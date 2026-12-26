@@ -30,11 +30,19 @@ public enum SubscribeStatus
 /// Every topic has a gate lock. Publishing (append + fanout) and subscribing (replay + registration) both run under
 /// that gate, so a subscriber never misses or duplicates a frame between its replay and its first live frame, and all
 /// subscribers observe frames in sequence order. Enqueueing never blocks, so holding the gate during fanout is cheap.
+/// Subscribers are kept as a copy-on-write array per topic, so fanout is a flat loop with no lookups or enumerators.
+/// Topics with no subscribers and no published frames are evicted, so subscribe/unsubscribe probes cannot leak memory.
 /// </remarks>
 public sealed class StreamBroker : IStreamPublisher
 {
     /// <summary>Maximum topic length (matches the SQL backplane column size).</summary>
     public const int MaxTopicLength = 200;
+
+    /// <summary>Deny reason when the session already holds <see cref="StreamFlowServerOptions.MaxTopicsPerSession"/> topics.</summary>
+    public const string SessionTopicLimitReason = "session_topic_limit";
+
+    /// <summary>Deny reason when the broker already holds <see cref="StreamFlowServerOptions.MaxTotalTopics"/> topics.</summary>
+    public const string BrokerTopicLimitReason = "broker_topic_limit";
 
     private readonly StreamFlowServerOptions _options;
     private readonly IStreamSerializer _serializer;
@@ -43,7 +51,9 @@ public sealed class StreamBroker : IStreamPublisher
 
     private readonly ConcurrentDictionary<string, TopicState> _topics = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, StreamSession> _sessions = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, StreamSession>> _topicSessions = new(StringComparer.Ordinal);
+
+    // Serializes creation of brand-new topics so concurrent creates cannot exceed MaxTotalTopics.
+    private readonly object _topicCountGate = new();
 
     public StreamBroker(
         StreamFlowServerOptions options,
@@ -70,26 +80,44 @@ public sealed class StreamBroker : IStreamPublisher
     /// <summary>Number of registered sessions.</summary>
     public int SessionCount => _sessions.Count;
 
+    /// <summary>Number of live topics (ring buffers) held by the broker.</summary>
+    public int TopicCount => _topics.Count;
+
+    /// <summary>Number of sessions currently subscribed to <paramref name="topic"/> (0 when the topic does not exist).</summary>
+    public int GetSubscriberCount(string topic)
+    {
+        ArgumentNullException.ThrowIfNull(topic);
+        return _topics.TryGetValue(topic, out TopicState? state) ? state.Subscribers.Length : 0;
+    }
+
     /// <inheritdoc />
+    /// <exception cref="InvalidOperationException">The topic does not exist and <see cref="StreamFlowServerOptions.MaxTotalTopics"/> is reached.</exception>
     public Task<StreamEnvelope> PublishAsync(StreamPublishRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
         ct.ThrowIfCancellationRequested();
         EnsureValidTopic(request.Topic);
 
-        TopicState state = GetTopicState(request.Topic);
-        SerializedStreamFrame frame;
+        SerializedStreamFrame? frame = null;
         long fanout = 0;
 
-        lock (state.Gate)
+        while (frame is null)
         {
-            frame = state.Buffer.Append(request, _serializer);
-
-            if (_topicSessions.TryGetValue(request.Topic, out ConcurrentDictionary<string, StreamSession>? subscribers))
+            TopicState state = GetOrCreateTopicStateOrThrow(request.Topic);
+            lock (state.Gate)
             {
-                foreach (KeyValuePair<string, StreamSession> entry in subscribers)
+                if (state.Removed)
                 {
-                    if (Deliver(entry.Value, frame))
+                    // Raced with idle eviction; retry against the replacement state.
+                    continue;
+                }
+
+                frame = state.Buffer.Append(request, _serializer);
+
+                StreamSession[] subs = state.Subscribers;
+                for (int i = 0; i < subs.Length; i++)
+                {
+                    if (Deliver(subs[i], frame))
                     {
                         fanout++;
                     }
@@ -148,12 +176,7 @@ public sealed class StreamBroker : IStreamPublisher
         session.Complete();
         foreach (string topic in session.Topics)
         {
-            if (_topicSessions.TryGetValue(topic, out ConcurrentDictionary<string, StreamSession>? map))
-            {
-                map.TryRemove(connId, out _);
-            }
-
-            session.TryRemoveTopic(topic);
+            RemoveSubscription(session, topic);
         }
 
         session.Dispose();
@@ -233,22 +256,49 @@ public sealed class StreamBroker : IStreamPublisher
                 continue;
             }
 
-            if (_topicSessions.TryGetValue(topic, out ConcurrentDictionary<string, StreamSession>? map))
-            {
-                map.TryRemove(session!.ConnId, out _);
-            }
-
-            session!.TryRemoveTopic(topic);
+            RemoveSubscription(session!, topic);
         }
 
         return Task.FromResult(SubscribeStatus.Ok);
     }
 
+    /// <summary>
+    /// Evicts every topic that has no subscribers and has never been published to, so subscribe/unsubscribe probes
+    /// cannot accumulate empty ring buffers. Returns the number of evicted topics.
+    /// </summary>
+    public int PruneIdleTopics()
+    {
+        int evicted = 0;
+        foreach (KeyValuePair<string, TopicState> entry in _topics)
+        {
+            lock (entry.Value.Gate)
+            {
+                if (TryEvictIdleLocked(entry.Key, entry.Value))
+                {
+                    evicted++;
+                }
+            }
+        }
+
+        return evicted;
+    }
+
     /// <summary>Returns the current cursor for a topic (creating an empty buffer if needed).</summary>
+    /// <exception cref="InvalidOperationException">The topic does not exist and <see cref="StreamFlowServerOptions.MaxTotalTopics"/> is reached.</exception>
     public StreamCursor GetTopicCursor(string topic)
     {
         EnsureValidTopic(topic);
-        return GetTopicState(topic).Buffer.CurrentCursor;
+        while (true)
+        {
+            TopicState state = GetOrCreateTopicStateOrThrow(topic);
+            lock (state.Gate)
+            {
+                if (!state.Removed)
+                {
+                    return state.Buffer.CurrentCursor;
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -256,30 +306,40 @@ public sealed class StreamBroker : IStreamPublisher
     /// </summary>
     /// <param name="topic">Topic to reset.</param>
     /// <param name="epoch">Optional explicit epoch (deterministic tests); <see langword="null"/> generates one.</param>
+    /// <exception cref="InvalidOperationException">The topic does not exist and <see cref="StreamFlowServerOptions.MaxTotalTopics"/> is reached.</exception>
     public StreamCursor ResetTopicEpoch(string topic, string? epoch = null)
     {
         EnsureValidTopic(topic);
-        TopicState state = GetTopicState(topic);
 
-        lock (state.Gate)
+        while (true)
         {
-            var buffer = new TopicRingBuffer(topic, _options.RingBufferCapacity, epoch);
-            state.Buffer = buffer;
-            StreamCursor cursor = buffer.CurrentCursor;
-
-            if (_topicSessions.TryGetValue(topic, out ConcurrentDictionary<string, StreamSession>? subscribers) && !subscribers.IsEmpty)
+            TopicState state = GetOrCreateTopicStateOrThrow(topic);
+            lock (state.Gate)
             {
-                SerializedStreamFrame resync = CreateResyncFrame(topic, cursor);
-                foreach (KeyValuePair<string, StreamSession> entry in subscribers)
+                if (state.Removed)
                 {
-                    if (Deliver(entry.Value, resync))
+                    continue;
+                }
+
+                var buffer = new TopicRingBuffer(topic, _options.RingBufferCapacity, epoch);
+                state.Buffer = buffer;
+                StreamCursor cursor = buffer.CurrentCursor;
+
+                StreamSession[] subs = state.Subscribers;
+                if (subs.Length > 0)
+                {
+                    SerializedStreamFrame resync = CreateResyncFrame(topic, cursor);
+                    for (int i = 0; i < subs.Length; i++)
                     {
-                        _metrics.IncrementResyncTriggers();
+                        if (Deliver(subs[i], resync))
+                        {
+                            _metrics.IncrementResyncTriggers();
+                        }
                     }
                 }
-            }
 
-            return cursor;
+                return cursor;
+            }
         }
     }
 
@@ -305,15 +365,47 @@ public sealed class StreamBroker : IStreamPublisher
     private TopicSubscribeResult SubscribeCore(StreamSession session, TopicSubscribeItem item)
     {
         string topic = item.Topic;
-        TopicState state = GetTopicState(topic);
 
-        lock (state.Gate)
+        // Cheap pre-check so a session at its cap cannot create (and leak) brand-new topics.
+        if (!session.IsSubscribed(topic) && session.TopicCount >= _options.MaxTopicsPerSession)
+        {
+            return Deny(topic, SessionTopicLimitReason);
+        }
+
+        while (true)
+        {
+            TopicState? state = TryGetOrCreateTopicState(topic);
+            if (state is null)
+            {
+                return Deny(topic, BrokerTopicLimitReason);
+            }
+
+            lock (state.Gate)
+            {
+                if (state.Removed)
+                {
+                    continue;
+                }
+
+                if (!session.TryAddTopic(topic, _options.MaxTopicsPerSession))
+                {
+                    // Lost a race against concurrent subscribes on the same session; drop the topic if we created it.
+                    TryEvictIdleLocked(topic, state);
+                    return Deny(topic, SessionTopicLimitReason);
+                }
+
+                return SubscribeLocked(session, item, state);
+            }
+        }
+    }
+
+    /// <summary>Replays/registers <paramref name="session"/> on <paramref name="state"/>. Caller holds <c>state.Gate</c>.</summary>
+    private TopicSubscribeResult SubscribeLocked(StreamSession session, TopicSubscribeItem item, TopicState state)
+    {
+        string topic = item.Topic;
         {
             TopicRingBuffer buffer = state.Buffer;
-            ConcurrentDictionary<string, StreamSession> map =
-                _topicSessions.GetOrAdd(topic, static _ => new ConcurrentDictionary<string, StreamSession>(StringComparer.Ordinal));
-
-            bool alreadySubscribed = map.ContainsKey(session.ConnId);
+            bool alreadySubscribed = state.ContainsSubscriber(session.ConnId);
             bool replayed = false;
             bool resyncRequired = false;
             StreamCursor cursor = buffer.CurrentCursor;
@@ -352,18 +444,57 @@ public sealed class StreamBroker : IStreamPublisher
                 }
             }
 
-            session.TryAddTopic(topic);
-            map[session.ConnId] = session;
+            state.AddOrUpdateSubscriber(session);
 
+            // RemoveSession closes the session before unregistering; if it raced past this topic, undo ourselves.
+            Interlocked.MemoryBarrier();
             if (session.IsClosed)
             {
-                map.TryRemove(session.ConnId, out _);
+                state.RemoveSubscriber(session.ConnId);
                 session.TryRemoveTopic(topic);
+                TryEvictIdleLocked(topic, state);
             }
 
             return new TopicSubscribeResult(topic, cursor.Epoch, cursor.Seq, allowed: true, replayed: replayed, resyncRequired: resyncRequired);
         }
     }
+
+    /// <summary>Removes <paramref name="session"/> from <paramref name="topic"/> under the topic gate and evicts the topic if idle.</summary>
+    private void RemoveSubscription(StreamSession session, string topic)
+    {
+        if (!_topics.TryGetValue(topic, out TopicState? state))
+        {
+            session.TryRemoveTopic(topic);
+            return;
+        }
+
+        lock (state.Gate)
+        {
+            // Both sides are mutated under the gate so a concurrent subscribe can never leave them inconsistent.
+            session.TryRemoveTopic(topic);
+            if (!state.Removed)
+            {
+                state.RemoveSubscriber(session.ConnId);
+                TryEvictIdleLocked(topic, state);
+            }
+        }
+    }
+
+    /// <summary>Must be called while holding <c>state.Gate</c>.</summary>
+    private bool TryEvictIdleLocked(string topic, TopicState state)
+    {
+        if (state.Removed || state.Subscribers.Length != 0 || state.Buffer.Seq != 0)
+        {
+            return false;
+        }
+
+        state.Removed = true;
+        _topics.TryRemove(new KeyValuePair<string, TopicState>(topic, state));
+        return true;
+    }
+
+    private static TopicSubscribeResult Deny(string topic, string reason) =>
+        new(topic, string.Empty, 0, allowed: false, denyReason: reason);
 
     private SubscribeStatus ResolveSession(string connId, StreamAuthContext caller, out StreamSession? session)
     {
@@ -405,8 +536,36 @@ public sealed class StreamBroker : IStreamPublisher
         return new SerializedStreamFrame(envelope, bytes);
     }
 
-    private TopicState GetTopicState(string topic) =>
-        _topics.GetOrAdd(topic, static (t, capacity) => new TopicState(new TopicRingBuffer(t, capacity)), _options.RingBufferCapacity);
+    /// <summary>Returns the topic state, creating it when absent; <see langword="null"/> when <c>MaxTotalTopics</c> is reached.</summary>
+    private TopicState? TryGetOrCreateTopicState(string topic)
+    {
+        if (_topics.TryGetValue(topic, out TopicState? existing))
+        {
+            return existing;
+        }
+
+        lock (_topicCountGate)
+        {
+            if (_topics.TryGetValue(topic, out existing))
+            {
+                return existing;
+            }
+
+            // Evictions only shrink the count, so checking under the creation gate is race-free.
+            if (_topics.Count >= _options.MaxTotalTopics)
+            {
+                return null;
+            }
+
+            var created = new TopicState(new TopicRingBuffer(topic, _options.RingBufferCapacity));
+            _topics[topic] = created;
+            return created;
+        }
+    }
+
+    private TopicState GetOrCreateTopicStateOrThrow(string topic) =>
+        TryGetOrCreateTopicState(topic)
+        ?? throw new InvalidOperationException($"The broker topic limit ({_options.MaxTotalTopics}) has been reached; topic '{topic}' cannot be created.");
 
     private static bool IsValidTopic(string? topic) =>
         !string.IsNullOrWhiteSpace(topic) && topic.Length <= MaxTopicLength;
@@ -419,12 +578,58 @@ public sealed class StreamBroker : IStreamPublisher
         }
     }
 
+    /// <remarks>All mutations happen under <see cref="Gate"/>.</remarks>
     private sealed class TopicState
     {
+        private readonly Dictionary<string, StreamSession> _subscriberIndex = new(StringComparer.Ordinal);
+
+        /// <summary>Copy-on-write snapshot of subscribers; replaced atomically on every membership change.</summary>
+        public volatile StreamSession[] Subscribers = Array.Empty<StreamSession>();
+
         public TopicState(TopicRingBuffer buffer) => Buffer = buffer;
 
         public object Gate { get; } = new();
 
         public TopicRingBuffer Buffer { get; set; }
+
+        /// <summary>Set (under <see cref="Gate"/>) once the state was evicted from the topic map; callers must retry.</summary>
+        public bool Removed { get; set; }
+
+        public bool ContainsSubscriber(string connId) => _subscriberIndex.ContainsKey(connId);
+
+        public void AddOrUpdateSubscriber(StreamSession session)
+        {
+            if (_subscriberIndex.TryGetValue(session.ConnId, out StreamSession? existing) && ReferenceEquals(existing, session))
+            {
+                return;
+            }
+
+            _subscriberIndex[session.ConnId] = session;
+            PublishSnapshot();
+        }
+
+        public bool RemoveSubscriber(string connId)
+        {
+            if (!_subscriberIndex.Remove(connId))
+            {
+                return false;
+            }
+
+            PublishSnapshot();
+            return true;
+        }
+
+        private void PublishSnapshot()
+        {
+            if (_subscriberIndex.Count == 0)
+            {
+                Subscribers = Array.Empty<StreamSession>();
+                return;
+            }
+
+            var snapshot = new StreamSession[_subscriberIndex.Count];
+            _subscriberIndex.Values.CopyTo(snapshot, 0);
+            Subscribers = snapshot;
+        }
     }
 }

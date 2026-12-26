@@ -53,11 +53,14 @@ public static class StreamFlowEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(endpoints);
 
         IServiceProvider sp = endpoints.ServiceProvider;
+        StreamFlowServerOptions options = sp.GetRequiredService<StreamFlowServerOptions>();
         var deps = new Dependencies(
             sp.GetRequiredService<StreamBroker>(),
-            sp.GetRequiredService<StreamFlowServerOptions>(),
+            options,
             sp.GetRequiredService<IStreamTicketStore>(),
-            sp.GetRequiredService<StreamFlowMetrics>());
+            sp.GetRequiredService<StreamFlowMetrics>(),
+            new KeyedRateLimiter(options.TicketRateLimitBurst, options.TicketRateLimitPerMinute / 60.0),
+            new KeyedRateLimiter(options.SubsRateLimitBurst, options.SubsRateLimitPerMinute / 60.0));
 
         RouteGroupBuilder group = endpoints.MapGroup(NormalizePrefix(prefix ?? deps.Options.RoutePrefix));
         group.MapPost("/ticket", http => HandleTicketAsync(http, deps));
@@ -115,6 +118,11 @@ public static class StreamFlowEndpointRouteBuilderExtensions
         if (auth is null)
         {
             http.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        if (IsRateLimited(http, auth, deps.TicketLimiter))
+        {
             return;
         }
 
@@ -184,16 +192,24 @@ public static class StreamFlowEndpointRouteBuilderExtensions
     {
         ChannelReader<SerializedStreamFrame> reader = session.Reader;
         TimeSpan heartbeat = deps.Options.HeartbeatInterval;
+        int maxBatchFrames = deps.Options.MaxFlushBatchFrames;
+        long maxBatchBytes = deps.Options.MaxFlushBatchBytes;
         Task<bool>? readTask = null;
         Task? heartbeatTask = null;
 
         while (!ct.IsCancellationRequested)
         {
+            // Cap each batch so huge bursts flush progressively while normal bursts still flush in one syscall.
             long batchBytes = 0;
-            while (!session.IsOverflowed && reader.TryRead(out SerializedStreamFrame? frame))
+            int batchFrames = 0;
+            while (batchFrames < maxBatchFrames
+                   && batchBytes < maxBatchBytes
+                   && !session.IsOverflowed
+                   && reader.TryRead(out SerializedStreamFrame? frame))
             {
                 output.Write(frame.SseBytes.AsSpan());
                 batchBytes += frame.SseBytes.Length;
+                batchFrames++;
             }
 
             if (session.IsOverflowed)
@@ -209,6 +225,12 @@ public static class StreamFlowEndpointRouteBuilderExtensions
                 if (flush.IsCompleted || flush.IsCanceled)
                 {
                     return;
+                }
+
+                if (batchFrames >= maxBatchFrames || batchBytes >= maxBatchBytes)
+                {
+                    // Batch was capped; more frames are likely queued, so drain again without waiting.
+                    continue;
                 }
             }
 
@@ -277,6 +299,11 @@ public static class StreamFlowEndpointRouteBuilderExtensions
             return;
         }
 
+        if (IsRateLimited(http, auth, deps.SubsLimiter))
+        {
+            return;
+        }
+
         string? connId = http.Request.RouteValues["connId"] as string;
         if (string.IsNullOrWhiteSpace(connId))
         {
@@ -321,6 +348,33 @@ public static class StreamFlowEndpointRouteBuilderExtensions
 
         http.Response.Headers.CacheControl = "no-store";
         await http.Response.WriteAsJsonAsync(new SubsResponse(results), s_json, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Applies <paramref name="limiter"/> keyed by user id (authenticated) or client IP (anonymous). When rejected, writes
+    /// <c>429</c> with <c>Retry-After</c> and returns <see langword="true"/>.
+    /// </summary>
+    private static bool IsRateLimited(HttpContext http, StreamAuthContext auth, KeyedRateLimiter limiter)
+    {
+        if (!limiter.IsEnabled)
+        {
+            return false;
+        }
+
+        string key = auth.IsAuthenticated
+            ? auth.UserId
+            : "ip:" + (http.Connection.RemoteIpAddress?.ToString() ?? "unknown");
+        if (limiter.TryAcquire(key, out TimeSpan retryAfter))
+        {
+            return false;
+        }
+
+        int seconds = retryAfter >= TimeSpan.FromSeconds(int.MaxValue)
+            ? int.MaxValue
+            : Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds));
+        http.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        http.Response.Headers.RetryAfter = seconds.ToString(CultureInfo.InvariantCulture);
+        return true;
     }
 
     private static int ToStatusCode(SubscribeStatus status) => status switch
@@ -612,7 +666,9 @@ public static class StreamFlowEndpointRouteBuilderExtensions
         StreamBroker Broker,
         StreamFlowServerOptions Options,
         IStreamTicketStore Tickets,
-        StreamFlowMetrics Metrics);
+        StreamFlowMetrics Metrics,
+        KeyedRateLimiter TicketLimiter,
+        KeyedRateLimiter SubsLimiter);
 
     private sealed record TicketResponse(string Ticket, DateTimeOffset ExpiresAtUtc);
 

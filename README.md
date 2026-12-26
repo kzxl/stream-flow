@@ -292,6 +292,36 @@ Measured on `.NET 9.0.23 (X64)`, Windows 10 (`10.0.19045`), 12 logical CPUs (`Se
 | Replay 1,024 missed frames (full ring) | 1,024 | 162.85 | 61,406 | 62,879,796 | 8,264.1 | 13 |
 | Evicted gap (`RequireResync`) | 0 | 0.69 | 14,549,687 | 0 | 48.1 | 0 |
 
+## Live Demo & Visual Proof
+
+Two runnable sample apps demonstrate StreamFlow end-to-end across **ASP.NET Core 9.0**, **Browser (zero-dependency SSE + coalescing)**, and **real `.NET Framework 4.6.2` WinForms**:
+
+```bash
+# Terminal 1 — Start the ASP.NET Core SSE server & web dashboard (http://127.0.0.1:5188)
+dotnet run -c Release --project samples/StreamFlow.Demo.Server -- --urls http://127.0.0.1:5188
+
+# Terminal 2 — Run the .NET Framework 4.6.2 WinForms live client
+samples\StreamFlow.Demo.WinForms\bin\Release\net462\StreamFlow.Demo.WinForms.exe --server http://127.0.0.1:5188
+```
+
+### 1. WinForms (`.NET Framework 4.6.2`) — 2,000-event burst coalesced into 3 UI redraws (`99.9%` saved)
+
+All 20 intentionally stale older-version events were dropped by the monotonic `ver` guard, zero external NuGet dependencies required on `net462`.
+
+![StreamFlow WinForms net462 live burst demo](docs/images/winforms-net462-burst.png)
+
+### 2. WinForms (`.NET Framework 4.6.2`) — Offline gap replay (`50/50`) & epoch reset resync
+
+Client disconnects at `ba7080786899:2000`, server publishes 50 events while offline, client reconnects with its tracked cursor and recovers all **50/50** missed events. Resetting the topic epoch (`3e2384e4d2bb:0`) triggers an automatic `resync` snapshot reload.
+
+![StreamFlow WinForms net462 gap replay and epoch resync demo](docs/images/winforms-net462-replay-resync.png)
+
+### 3. Web Dashboard — Real SSE + ticket auth + shared-byte fanout telemetry
+
+Zero-dependency browser dashboard (`100 ms` coalescing window) connected via single-use ticket auth: `2,000` raw events compacted into **`2` UI batches (`99.90%` redraw saved)**, `20` stale events dropped, and `684.9 KB` serialized once for `685.0 KB` written.
+
+![StreamFlow Web Dashboard live demo](docs/images/web-dashboard-live.png)
+
 ## Building
 
 ```bash

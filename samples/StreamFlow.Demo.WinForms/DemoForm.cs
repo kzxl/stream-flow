@@ -841,13 +841,13 @@ public partial class DemoForm : Form
         {
             BeginInvoke(action);
         }
-        catch (InvalidOperationException)
-        {
-            // Handle destroyed between the guard and the post.
-        }
         catch (ObjectDisposedException)
         {
             // Form disposed between the guard and the post.
+        }
+        catch (InvalidOperationException)
+        {
+            // Handle destroyed between the guard and the post.
         }
     }
 

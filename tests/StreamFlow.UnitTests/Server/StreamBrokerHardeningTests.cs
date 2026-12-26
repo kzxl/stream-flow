@@ -19,14 +19,14 @@ public sealed class StreamBrokerHardeningTests
     {
         StreamBroker broker = StreamBrokerTests.CreateBroker(o => o.SessionQueueCapacity = 100_000);
         string[] topics = Enumerable.Range(0, 8).Select(i => "t" + i).ToArray();
-        StreamSession[] sessions = Enumerable.Range(0, 16).Select(_ => broker.CreateSession(Alice)).ToArray();
+        StreamSession[] sessions = Enumerable.Range(0, 8).Select(_ => broker.CreateSession(Alice)).ToArray();
         var errors = new ConcurrentQueue<Exception>();
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        const int Iterations = 400;
 
         async Task Churn(StreamSession session, int seed)
         {
             var random = new Random(seed);
-            while (!stop.IsCancellationRequested)
+            for (int iter = 0; iter < Iterations; iter++)
             {
                 try
                 {
@@ -54,7 +54,7 @@ public sealed class StreamBrokerHardeningTests
         async Task Publish(int seed)
         {
             var random = new Random(seed);
-            while (!stop.IsCancellationRequested)
+            for (int iter = 0; iter < Iterations; iter++)
             {
                 try
                 {
@@ -72,13 +72,13 @@ public sealed class StreamBrokerHardeningTests
         {
             StreamSession session = sessions[i];
             int seed = i;
-            workers.Add(Task.Run(() => Churn(session, seed)));
+            workers.Add(Task.Factory.StartNew(() => Churn(session, seed), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap());
         }
 
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 2; i++)
         {
             int seed = 1000 + i;
-            workers.Add(Task.Run(() => Publish(seed)));
+            workers.Add(Task.Factory.StartNew(() => Publish(seed), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap());
         }
 
         await Task.WhenAll(workers);

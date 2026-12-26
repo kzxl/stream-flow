@@ -4,7 +4,10 @@
   --bg-surface: #FFFFFF;
   --bg-subtle: #F1F5F9;
   --border: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --err-border: #FECACA;
   --text-primary: #0F172A;
+  --text-on-brand: #FFFFFF;
   --text-secondary: #475569;
   --brand-primary: #1D4ED8;
   --brand-hover: #1E40AF;
@@ -81,7 +84,7 @@ code,
   color: var(--text-secondary);
   background: var(--bg-subtle);
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: 4px;
   padding: 2px 8px;
   white-space: nowrap;
 }
@@ -94,7 +97,7 @@ code,
   gap: 6px;
   height: 24px;
   padding: 0 9px;
-  border-radius: 999px;
+  border-radius: 4px;
   border: 1px solid currentColor;
   font-size: 12px;
   font-weight: 600;
@@ -151,7 +154,7 @@ code,
 
 .btn-primary {
   background: var(--brand-primary);
-  color: #FFFFFF;
+  color: var(--text-on-brand);
   border: 1px solid var(--brand-primary);
 }
 .btn-primary:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); }
@@ -161,7 +164,7 @@ code,
   color: var(--text-primary);
   border: 1px solid var(--border);
 }
-.btn-secondary:hover:not(:disabled) { background: var(--bg-subtle); border-color: #CBD5E1; }
+.btn-secondary:hover:not(:disabled) { background: var(--bg-subtle); border-color: var(--border-strong); }
 
 .btn-sm { height: 26px; padding: 0 10px; font-size: 12px; }
 
@@ -225,7 +228,7 @@ code,
   padding: 7px 10px 7px 12px;
   color: var(--err);
   background: var(--err-bg);
-  border: 1px solid #FECACA;
+  border: 1px solid var(--err-border);
   border-radius: var(--radius);
 }
 .banner-icon { flex: 0 0 16px; }
@@ -302,13 +305,13 @@ code,
   align-items: center;
   height: 20px;
   padding: 0 8px;
-  border-radius: 999px;
+  border-radius: 4px;
   border: 1px solid currentColor;
   font-size: 11.5px;
   font-weight: 600;
 }
 .status-pending { color: var(--warn); background: var(--warn-bg); }
-.status-packing { color: var(--text-secondary); background: var(--bg-subtle); border-color: #CBD5E1; }
+.status-packing { color: var(--text-secondary); background: var(--bg-subtle); border-color: var(--border-strong); }
 .status-shipped { color: var(--info); background: var(--info-bg); }
 .status-delivered { color: var(--ok); background: var(--ok-bg); }
 

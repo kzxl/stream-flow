@@ -1,0 +1,25 @@
+{
+  "name": "@kzxl/stream-flow",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript client for StreamFlow SSE change feeds with cursor resume and UI delta coalescing.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "types": "./src/index.ts",
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test test/stream-flow.test.ts",
+    "check-size": "node scripts/check-size.mjs"
+  }
+}

@@ -117,9 +117,107 @@ public sealed class StreamCoalescingBufferTests
         _clock.Advance(TimeSpan.FromSeconds(2));
         Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, version: 0)));
         Assert.Single(buffer.FlushNow().Upserts);
+    }
 
-        // The monotonic version guard still rejects versioned replays below the delete after the TTL.
-        Assert.False(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, version: 9)));
+    [Theory]
+    [InlineData(10)]
+    [InlineData(9)]
+    [InlineData(1)]
+    public void Tombstone_ExpiryRemovesVersionEntry_LowerOrEqualVersionCanRecreate(long recreateVersion)
+    {
+        // Parity with the TS coalescer: an expired tombstone purges the key's version entry.
+        using StreamCoalescingBuffer buffer = Create(o => o.TombstoneTtl = TimeSpan.FromSeconds(45));
+
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Delete, version: 10)));
+        buffer.FlushNow();
+        Assert.Equal(1, buffer.TrackedKeyCount);
+
+        _clock.Advance(TimeSpan.FromSeconds(30));
+        Assert.False(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, version: recreateVersion)));
+
+        _clock.Advance(TimeSpan.FromSeconds(16));
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, version: recreateVersion)));
+        Assert.Equal(recreateVersion, Assert.Single(buffer.FlushNow().Upserts).Version);
+        Assert.Equal(1, buffer.TrackedKeyCount);
+    }
+
+    [Fact]
+    public void Tombstone_ExpiryDuringPrune_RemovesVersionEntry()
+    {
+        using StreamCoalescingBuffer buffer = Create(o => o.TombstoneTtl = TimeSpan.FromSeconds(5));
+
+        buffer.Enqueue(Envelopes.Create(StreamOp.Delete, key: "gone", version: 10));
+        buffer.FlushNow();
+        Assert.Equal(1, buffer.TrackedKeyCount);
+
+        _clock.Advance(TimeSpan.FromSeconds(6));
+        Assert.True(buffer.FlushNow().IsEmpty); // PruneIfDue runs here.
+        Assert.Equal(0, buffer.TrackedKeyCount);
+
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "gone", version: 3)));
+    }
+
+    [Fact]
+    public void Tombstone_RecreatedByHigherVersion_KeepsVersionGuardAfterTtl()
+    {
+        using StreamCoalescingBuffer buffer = Create(o => o.TombstoneTtl = TimeSpan.FromSeconds(5));
+
+        buffer.Enqueue(Envelopes.Create(StreamOp.Delete, version: 10));
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, version: 12)));
+        buffer.FlushNow();
+
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        buffer.FlushNow();
+        Assert.False(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, version: 11)));
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, version: 13)));
+    }
+
+    [Fact]
+    public void MaxTrackedKeys_EvictsLeastRecentlyUsed_RetainsRecentlyRefreshed()
+    {
+        using StreamCoalescingBuffer buffer = Create(o => o.MaxTrackedKeys = 2);
+
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "a", version: 5)));
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "b", version: 5)));
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "a", version: 6))); // refresh "a"
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "c", version: 5))); // evicts "b"
+        Assert.Equal(2, buffer.TrackedKeyCount);
+        buffer.FlushNow();
+
+        Assert.False(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "a", version: 6)));
+        Assert.False(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "c", version: 5)));
+        Assert.Equal(2, buffer.StaleDroppedCount);
+
+        // "b" was evicted, so an older version is no longer recognised as stale.
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "b", version: 1)));
+        Assert.Equal(2, buffer.TrackedKeyCount);
+    }
+
+    [Fact]
+    public void MaxTrackedKeys_ReadAccessRefreshesRecency()
+    {
+        using StreamCoalescingBuffer buffer = Create(o => o.MaxTrackedKeys = 2);
+
+        buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "a", version: 5));
+        buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "b", version: 5));
+        Assert.False(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "a", version: 4))); // stale read touches "a"
+        buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "c", version: 5)); // evicts "b", not "a"
+
+        Assert.False(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "a", version: 5)));
+        Assert.True(buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "b", version: 1)));
+    }
+
+    [Fact]
+    public void MaxTrackedKeys_BurstOverManyKeys_StaysBounded()
+    {
+        using StreamCoalescingBuffer buffer = Create(o => o.MaxTrackedKeys = 100);
+
+        for (int i = 0; i < 1_000; i++)
+        {
+            buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "k" + i, version: 1));
+        }
+
+        Assert.Equal(100, buffer.TrackedKeyCount);
     }
 
     [Fact]
@@ -253,6 +351,8 @@ public sealed class StreamCoalescingBufferTests
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new StreamCoalescingBuffer(new StreamCoalescingOptions { FlushInterval = TimeSpan.Zero, AutoStartTimer = false }));
         Assert.Throws<ArgumentOutOfRangeException>(() => new StreamCoalescingBuffer(new StreamCoalescingOptions { TombstoneTtl = TimeSpan.FromSeconds(-1), AutoStartTimer = false }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new StreamCoalescingBuffer(new StreamCoalescingOptions { MaxTrackedKeys = 0, AutoStartTimer = false }));
+        Assert.Equal(50_000, new StreamCoalescingOptions().MaxTrackedKeys);
     }
 
     private StreamCoalescingBuffer Create(Action<StreamCoalescingOptions>? configure = null)

@@ -41,6 +41,13 @@ public sealed class SseStreamClient : IDisposable
     private long _watchdogTimeoutTicks;
     private int _disposed;
 
+    // TriggerReconnectNow plumbing (all guarded by _sync except the request flag).
+    private CancellationTokenSource? _backoffInterruptCts;
+    private CancellationTokenSource? _attemptCts;
+    private WatchdogState? _activeWatchdog;
+    private int _reconnectNowRequested;
+    private readonly StreamNetworkWatcher? _networkWatcher;
+
     public SseStreamClient(StreamClientOptions options)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
@@ -53,7 +60,16 @@ public sealed class SseStreamClient : IDisposable
             : new HttpClient();
         _http.Timeout = Timeout.InfiniteTimeSpan;
         _watchdogTimeoutTicks = (options.HeartbeatTimeout ?? StreamClientOptions.DefaultHeartbeatTimeout).Ticks;
+
+        if (options.ReconnectOnNetworkChange)
+        {
+            _networkWatcher = new StreamNetworkWatcher(options.NetworkChangeDebounce);
+            _networkWatcher.NetworkChanged += OnNetworkChanged;
+        }
     }
+
+    /// <summary>Network watcher hooked when <see cref="StreamClientOptions.ReconnectOnNetworkChange"/> is enabled.</summary>
+    internal StreamNetworkWatcher? NetworkWatcher => _networkWatcher;
 
     /// <summary>Raised for every received data envelope (including <see cref="StreamOp.Resync"/>).</summary>
     public Action<StreamEnvelope>? OnEnvelope { get; set; }
@@ -323,11 +339,53 @@ public sealed class SseStreamClient : IDisposable
         await PostSubscriptionsAsync(connId, body, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Forces an immediate reconnect: interrupts an active reconnect backoff delay, aborts a pending connect attempt,
+    /// and kills the live socket (via its watchdog) so the stream re-opens right away with every tracked
+    /// <c>(epoch, seq)</c> cursor. A forced reconnect is not reported through <see cref="OnError"/>.
+    /// No-op when the client is disposed or the stream loop is not running.
+    /// </summary>
+    public void TriggerReconnectNow()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        CancellationTokenSource? backoff;
+        CancellationTokenSource? attempt;
+        WatchdogState? watchdog;
+        lock (_sync)
+        {
+            if (_loopTask == null || _loopTask.IsCompleted)
+            {
+                return;
+            }
+
+            // Set before cancelling so a loop that is just about to enter backoff skips the delay.
+            Interlocked.Exchange(ref _reconnectNowRequested, 1);
+            backoff = _backoffInterruptCts;
+            _backoffInterruptCts = null;
+            attempt = _attemptCts;
+            watchdog = _activeWatchdog;
+        }
+
+        CancelQuietly(backoff);
+        watchdog?.Kill();
+        CancelQuietly(attempt);
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
+        }
+
+        if (_networkWatcher != null)
+        {
+            _networkWatcher.NetworkChanged -= OnNetworkChanged;
+            _networkWatcher.Dispose();
         }
 
         TaskCompletionSource<bool>? waiter;
@@ -464,7 +522,8 @@ public sealed class SseStreamClient : IDisposable
         Func<TimeSpan> timeoutProvider,
         Action<byte[], int, int> onData,
         CancellationToken cancellationToken,
-        int bufferSize = 8192)
+        int bufferSize = 8192,
+        Action<WatchdogState?>? watchdogTracker = null)
     {
         if (stream == null)
         {
@@ -489,6 +548,7 @@ public sealed class SseStreamClient : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
 
         var state = new WatchdogState(stream, resource);
+        watchdogTracker?.Invoke(state);
         using var watchdogCts = new CancellationTokenSource();
         Task watchdog = Task.Run(() => RunWatchdogAsync(state, timeoutProvider, watchdogCts.Token));
         CancellationTokenRegistration registration = cancellationToken.Register(static s => ((WatchdogState)s!).Kill(), state);
@@ -547,6 +607,7 @@ public sealed class SseStreamClient : IDisposable
         }
         finally
         {
+            watchdogTracker?.Invoke(null);
             registration.Dispose();
             CancelQuietly(watchdogCts);
             try
@@ -616,9 +677,18 @@ public sealed class SseStreamClient : IDisposable
                 SetState(everConnected || attempt > 0 ? StreamConnectionState.Reconnecting : StreamConnectionState.Connecting);
                 var context = new ConnectionContext();
                 Exception failure;
+                // A reconnect request raised before this attempt is satisfied by the attempt itself. Clear the flag
+                // BEFORE publishing the attempt CTS so a request that cancels this attempt is classified as forced.
+                Interlocked.Exchange(ref _reconnectNowRequested, 0);
+                var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                lock (_sync)
+                {
+                    _attemptCts = attemptCts;
+                }
+
                 try
                 {
-                    await RunConnectionAsync(context, token).ConfigureAwait(false);
+                    await RunConnectionAsync(context, attemptCts.Token).ConfigureAwait(false);
                     failure = new IOException("The event stream was closed by the server.");
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -629,8 +699,21 @@ public sealed class SseStreamClient : IDisposable
                 {
                     failure = ex;
                 }
+                finally
+                {
+                    lock (_sync)
+                    {
+                        if (ReferenceEquals(_attemptCts, attemptCts))
+                        {
+                            _attemptCts = null;
+                        }
+                    }
 
-                lastError = failure;
+                    attemptCts.Dispose();
+                }
+
+                bool forced = Interlocked.Exchange(ref _reconnectNowRequested, 0) != 0;
+                lastError = forced ? null : failure;
 
                 if (context.HandshakeReceived)
                 {
@@ -646,6 +729,12 @@ public sealed class SseStreamClient : IDisposable
                 if (token.IsCancellationRequested)
                 {
                     break;
+                }
+
+                if (forced)
+                {
+                    // Explicit TriggerReconnectNow: reconnect immediately, without error reporting or backoff.
+                    continue;
                 }
 
                 SafeInvoke(OnError, failure);
@@ -675,11 +764,7 @@ public sealed class SseStreamClient : IDisposable
                 }
 
                 SetState(StreamConnectionState.Reconnecting);
-                try
-                {
-                    await Task.Delay(delay, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
+                if (!await WaitBackoffAsync(delay, token).ConfigureAwait(false))
                 {
                     break;
                 }
@@ -708,6 +793,53 @@ public sealed class SseStreamClient : IDisposable
             }
 
             SetState(StreamConnectionState.Disconnected);
+        }
+    }
+
+    /// <summary>Waits for the reconnect backoff; returns <see langword="false"/> when the loop must stop.</summary>
+    private async Task<bool> WaitBackoffAsync(TimeSpan delay, CancellationToken token)
+    {
+        using (var interruptCts = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            lock (_sync)
+            {
+                _backoffInterruptCts = interruptCts;
+            }
+
+            try
+            {
+                // A TriggerReconnectNow that raced ahead of the swap above has already set the flag.
+                if (Volatile.Read(ref _reconnectNowRequested) == 0)
+                {
+                    await Task.Delay(delay, interruptCts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Lifetime cancellation or TriggerReconnectNow; distinguished below.
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    if (ReferenceEquals(_backoffInterruptCts, interruptCts))
+                    {
+                        _backoffInterruptCts = null;
+                    }
+                }
+            }
+        }
+
+        return !token.IsCancellationRequested;
+    }
+
+    private void OnNetworkChanged() => TriggerReconnectNow();
+
+    private void TrackWatchdog(WatchdogState? state)
+    {
+        lock (_sync)
+        {
+            _activeWatchdog = state;
         }
     }
 
@@ -740,7 +872,9 @@ public sealed class SseStreamClient : IDisposable
             }
         }
 
-        using (response)
+        WatchdogState? watchdog = null;
+        Stream? stream = null;
+        try
         {
             if (!response.IsSuccessStatusCode)
             {
@@ -750,17 +884,33 @@ public sealed class SseStreamClient : IDisposable
                     + " (" + response.ReasonPhrase + ").");
             }
 
-            Stream stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-            using (stream)
+            stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            var parser = new SseLineParser(evt => HandleEvent(context, evt));
+            await ReadStreamCoreAsync(
+                    stream,
+                    response,
+                    () => TimeSpan.FromTicks(Interlocked.Read(ref _watchdogTimeoutTicks)),
+                    parser.Feed,
+                    token,
+                    watchdogTracker: state =>
+                    {
+                        if (state != null)
+                        {
+                            watchdog = state;
+                        }
+
+                        TrackWatchdog(state);
+                    })
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            // A killed watchdog already disposes the response and stream off-thread. Disposing them again here could
+            // block the loop: on net462, closing an unfinished chunked ConnectStream tries to drain the (silent) socket.
+            if (watchdog == null || !watchdog.IsKilled)
             {
-                var parser = new SseLineParser(evt => HandleEvent(context, evt));
-                await ReadStreamCoreAsync(
-                        stream,
-                        response,
-                        () => TimeSpan.FromTicks(Interlocked.Read(ref _watchdogTimeoutTicks)),
-                        parser.Feed,
-                        token)
-                    .ConfigureAwait(false);
+                stream?.Dispose();
+                response.Dispose();
             }
         }
     }
@@ -1041,7 +1191,7 @@ public sealed class SseStreamClient : IDisposable
         public bool HandshakeReceived;
     }
 
-    private sealed class WatchdogState
+    internal sealed class WatchdogState
     {
         private readonly Stream _stream;
         private readonly IDisposable _resource;
@@ -1058,6 +1208,8 @@ public sealed class SseStreamClient : IDisposable
         }
 
         public Task KilledTask => _killedTcs.Task;
+
+        public bool IsKilled => Volatile.Read(ref _killed) != 0;
 
         public bool TimedOut
         {

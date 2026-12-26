@@ -105,6 +105,32 @@ describe("StreamCoalescer", () => {
     assert.deepEqual(c.flushNow()!.envelopes.map(e => e.op), ["upsert"]);
   });
 
+  it("bounds the version table with LRU eviction (maxTrackedKeys)", () => {
+    const { c } = make({ maxTrackedKeys: 2 });
+    c.enqueue(env({ op: "upsert", key: "a", ver: 5 }));
+    c.enqueue(env({ op: "upsert", key: "b", ver: 5 }));
+    c.enqueue(env({ op: "upsert", key: "a", ver: 6 })); // refreshes "a" -> "b" is now the oldest
+    c.enqueue(env({ op: "upsert", key: "c", ver: 5 })); // evicts "b"
+    c.flushNow();
+    c.enqueue(env({ op: "upsert", key: "a", ver: 6 })); // still tracked -> stale
+    c.enqueue(env({ op: "upsert", key: "c", ver: 5 })); // still tracked -> stale
+    assert.equal(c.metrics.staleDroppedCount, 2);
+    c.enqueue(env({ op: "upsert", key: "b", ver: 1 })); // evicted -> accepted
+    assert.deepEqual(c.flushNow()!.envelopes.map(e => [e.key, e.ver]), [["b", 1]]);
+    assert.equal(c.metrics.staleDroppedCount, 2);
+  });
+
+  it("keeps the version guard after a re-create once the old tombstone would have expired", () => {
+    const { c, tick } = make({ tombstoneTtlMs: 1000 });
+    c.enqueue(env({ op: "delete", key: "1", ver: 5 }));
+    c.enqueue(env({ op: "upsert", key: "1", ver: 7 }));
+    c.flushNow();
+    tick(2000);
+    c.enqueue(env({ op: "upsert", key: "1", ver: 6 }));
+    assert.equal(c.metrics.staleDroppedCount, 1);
+    assert.equal(c.flushNow(), null);
+  });
+
   it("suppresses self echoes until the TTL expires", () => {
     const { c, tick } = make({ echoSuppressionTtlMs: 500 });
     c.recordLocalMutation("me-1");

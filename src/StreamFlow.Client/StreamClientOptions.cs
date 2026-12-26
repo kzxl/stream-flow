@@ -63,6 +63,16 @@ public sealed class StreamClientOptions
     /// <summary>Reconnect automatically after a dropped connection. Default <see langword="true"/>.</summary>
     public bool AutoReconnect { get; set; } = true;
 
+    /// <summary>
+    /// Watch OS network notifications (availability / address changes) and call
+    /// <see cref="SseStreamClient.TriggerReconnectNow"/> so a stale socket is replaced immediately instead of waiting for
+    /// the heartbeat watchdog. Default <see langword="true"/>.
+    /// </summary>
+    public bool ReconnectOnNetworkChange { get; set; } = true;
+
+    /// <summary>Debounce window for network change notifications (clamped to at least 50 ms). Default 300 ms.</summary>
+    public TimeSpan NetworkChangeDebounce { get; set; } = StreamNetworkWatcher.DefaultDebounce;
+
     internal void Validate()
     {
         if (BaseUri == null)
@@ -93,6 +103,11 @@ public sealed class StreamClientOptions
         if (MinConnectionLimit < 1)
         {
             throw new ArgumentOutOfRangeException(nameof(MinConnectionLimit));
+        }
+
+        if (ReconnectOnNetworkChange && NetworkChangeDebounce <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(NetworkChangeDebounce), "NetworkChangeDebounce must be positive.");
         }
     }
 }

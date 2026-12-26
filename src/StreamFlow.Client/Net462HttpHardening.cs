@@ -1,5 +1,6 @@
 using System;
 #if NET462
+using System.Collections.Generic;
 using System.Net;
 #endif
 
@@ -43,13 +44,67 @@ public static class Net462HttpHardening
     public static readonly TimeSpan MinimumWatchdogTimeout = TimeSpan.FromMilliseconds(100);
 
 #if NET462
+    /// <summary>Upper bound of strongly retained service points.</summary>
+    internal const int MaxRetainedServicePoints = 256;
+
     private static readonly object SecurityProtocolLock = new object();
+
+    // ServicePointManager only holds service points weakly: an idle ServicePoint (e.g. during reconnect backoff) can be
+    // collected and silently re-created with the default ConnectionLimit of 2. Keep hardened ones alive (bounded, FIFO).
+    private static readonly object RetainLock = new object();
+    private static readonly Dictionary<string, ServicePoint> RetainedServicePoints = new Dictionary<string, ServicePoint>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Queue<string> RetainOrder = new Queue<string>();
+
+    /// <summary>Number of service points currently retained (test hook).</summary>
+    internal static int RetainedServicePointCount
+    {
+        get
+        {
+            lock (RetainLock)
+            {
+                return RetainedServicePoints.Count;
+            }
+        }
+    }
+
+    /// <summary>Returns the retained service point for <paramref name="baseUri"/>'s authority, if any (test hook).</summary>
+    internal static ServicePoint? GetRetainedServicePoint(Uri baseUri)
+    {
+        lock (RetainLock)
+        {
+            return RetainedServicePoints.TryGetValue(baseUri.GetLeftPart(UriPartial.Authority), out ServicePoint? sp) ? sp : null;
+        }
+    }
+
+    private static void Retain(Uri baseUri, ServicePoint servicePoint)
+    {
+        string key = baseUri.GetLeftPart(UriPartial.Authority);
+        lock (RetainLock)
+        {
+            if (RetainedServicePoints.ContainsKey(key))
+            {
+                RetainedServicePoints[key] = servicePoint;
+                return;
+            }
+
+            while (RetainedServicePoints.Count >= MaxRetainedServicePoints && RetainOrder.Count > 0)
+            {
+                RetainedServicePoints.Remove(RetainOrder.Dequeue());
+            }
+
+            RetainedServicePoints[key] = servicePoint;
+            RetainOrder.Enqueue(key);
+        }
+    }
 #endif
 
     /// <summary>
     /// On <c>net462</c>: ORs <c>SecurityProtocolType.Tls12</c> into <c>ServicePointManager.SecurityProtocol</c>
     /// (preserving existing flags) and raises the service point connection limit for <paramref name="baseUri"/>
-    /// to at least <paramref name="minConnectionLimit"/> (never lowering it). On modern TFMs this is a no-op.
+    /// to at least <paramref name="minConnectionLimit"/> (never lowering it). Also raises
+    /// <c>ServicePointManager.DefaultConnectionLimit</c> to the same floor and strongly retains the hardened service point
+    /// (bounded, keyed by authority) so an idle one cannot be collected and re-created with the default limit of 2
+    /// during reconnect backoff. On modern TFMs this is a no-op.
     /// </summary>
     public static HttpHardeningResult EnsureHostDefaults(Uri baseUri, int minConnectionLimit = 16)
     {
@@ -76,12 +131,20 @@ public static class Net462HttpHardening
             }
         }
 
+        // Service points created later (e.g. after an unretained one is collected) inherit this default.
+        if (ServicePointManager.DefaultConnectionLimit < minConnectionLimit)
+        {
+            ServicePointManager.DefaultConnectionLimit = Math.Max(ServicePointManager.DefaultConnectionLimit, minConnectionLimit);
+        }
+
         ServicePoint servicePoint = ServicePointManager.FindServicePoint(baseUri);
         int previous = servicePoint.ConnectionLimit;
         if (previous < minConnectionLimit)
         {
             servicePoint.ConnectionLimit = minConnectionLimit;
         }
+
+        Retain(baseUri, servicePoint);
 
         return new HttpHardeningResult(true, tlsAdded, previous, servicePoint.ConnectionLimit);
 #else

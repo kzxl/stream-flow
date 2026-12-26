@@ -10,6 +10,10 @@
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="StreamFlow.UnitTests" />
+    <InternalsVisibleTo Include="StreamFlow.Net462Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\StreamFlow.Abstractions\StreamFlow.Abstractions.csproj" />
   </ItemGroup>
 </Project>

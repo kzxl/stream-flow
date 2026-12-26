@@ -84,7 +84,8 @@ public sealed class SqlIdentifierAndQueryTests
         Assert.Equal("[rt].[Events]", queries.QualifiedTable);
         Assert.Contains("MIN_ACTIVE_ROWVERSION()", queries.ReadBatchSql, StringComparison.Ordinal);
         Assert.Contains("RowVer > @LastRowVer", queries.ReadBatchSql, StringComparison.Ordinal);
-        Assert.Contains("RowVer < MIN_ACTIVE_ROWVERSION()", queries.ReadBatchSql, StringComparison.Ordinal);
+        Assert.Contains("DECLARE @SafeRowVer BINARY(8) = MIN_ACTIVE_ROWVERSION();", queries.ReadBatchSql, StringComparison.Ordinal);
+        Assert.Contains("RowVer < @SafeRowVer", queries.ReadBatchSql, StringComparison.Ordinal);
         Assert.Contains("TOP (@BatchSize)", queries.ReadBatchSql, StringComparison.Ordinal);
         Assert.Contains("ORDER BY RowVer ASC", queries.ReadBatchSql, StringComparison.Ordinal);
         Assert.Contains("FROM [rt].[Events]", queries.ReadBatchSql, StringComparison.Ordinal);

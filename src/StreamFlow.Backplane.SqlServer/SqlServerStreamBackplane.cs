@@ -39,6 +39,7 @@ public sealed partial class SqlServerStreamBackplane : IStreamBackplane, IAsyncD
 
     private CancellationTokenSource? _cts;
     private Task? _loop;
+    private bool _isStarting;
     private byte[] _watermark = RowVersionHelper.Zero;
     private long _deliveredCount;
 
@@ -69,14 +70,14 @@ public sealed partial class SqlServerStreamBackplane : IStreamBackplane, IAsyncD
     /// <summary>Total rows delivered to the local broker.</summary>
     public long DeliveredCount => Interlocked.Read(ref _deliveredCount);
 
-    /// <summary><see langword="true"/> while the poll loop is running.</summary>
+    /// <summary><see langword="true"/> while starting or while the poll loop is running.</summary>
     public bool IsRunning
     {
         get
         {
             lock (_lifecycleGate)
             {
-                return _loop is { IsCompleted: false };
+                return _isStarting || (_loop is { IsCompleted: false });
             }
         }
     }
@@ -89,25 +90,54 @@ public sealed partial class SqlServerStreamBackplane : IStreamBackplane, IAsyncD
     }
 
     /// <inheritdoc />
-    public Task StartAsync(Func<StreamPublishRequest, CancellationToken, Task> onMessage, CancellationToken ct = default)
+    public async Task StartAsync(Func<StreamPublishRequest, CancellationToken, Task> onMessage, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(onMessage);
 
         lock (_lifecycleGate)
         {
-            if (_loop is { IsCompleted: false })
+            if (_isStarting || (_loop is { IsCompleted: false }))
             {
                 throw new InvalidOperationException("The backplane is already running.");
             }
 
+            _isStarting = true;
+        }
+
+        byte[]? initialWatermark = null;
+        try
+        {
+            // Capture the initial watermark before returning so events published immediately after StartAsync are not skipped.
+            initialWatermark = await _store.GetSafeWatermarkAsync(ct).ConfigureAwait(false);
+            Volatile.Write(ref _watermark, initialWatermark);
+            LogWatermark(NodeId, RowVersionHelper.ToHex(initialWatermark));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            lock (_lifecycleGate)
+            {
+                _isStarting = false;
+            }
+
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // Defer watermark capture to the poll loop's retry/backoff path when SQL Server is briefly unavailable at startup.
+            LogPollFailed(ex, NodeId, 1, _options.PollInterval.TotalMilliseconds);
+        }
+
+        lock (_lifecycleGate)
+        {
             _cts?.Dispose();
             _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             CancellationToken token = _cts.Token;
-            _loop = Task.Run(() => RunLoopAsync(onMessage, token), CancellationToken.None);
+            byte[]? captured = initialWatermark;
+            _loop = Task.Run(() => RunLoopAsync(onMessage, captured, token), CancellationToken.None);
+            _isStarting = false;
         }
 
         LogStarted(NodeId);
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -209,9 +239,9 @@ public sealed partial class SqlServerStreamBackplane : IStreamBackplane, IAsyncD
         return new SqlDrainResult(watermark, delivered, skipped, rows.Count >= batchSize);
     }
 
-    private async Task RunLoopAsync(Func<StreamPublishRequest, CancellationToken, Task> onMessage, CancellationToken ct)
+    private async Task RunLoopAsync(Func<StreamPublishRequest, CancellationToken, Task> onMessage, byte[]? initialWatermark, CancellationToken ct)
     {
-        byte[]? watermark = null;
+        byte[]? watermark = initialWatermark;
         int failures = 0;
         DateTimeOffset nextPrune = DateTimeOffset.UtcNow + _options.PruneInterval;
 

@@ -11,7 +11,8 @@ public sealed class TopicRingBuffer
     private const int MaxEpochLength = 64;
 
     private readonly object _gate = new();
-    private readonly SerializedStreamFrame?[] _frames;
+    private readonly int _capacity;
+    private SerializedStreamFrame?[]? _frames;
     private long _seq;
     private long _oldestSeq = 1;
 
@@ -40,7 +41,7 @@ public sealed class TopicRingBuffer
 
         Topic = topic;
         Epoch = epoch is null ? NewEpoch() : ValidateEpoch(epoch);
-        _frames = new SerializedStreamFrame?[capacity];
+        _capacity = capacity;
     }
 
     /// <summary>Topic this buffer belongs to.</summary>
@@ -50,7 +51,7 @@ public sealed class TopicRingBuffer
     public string Epoch { get; }
 
     /// <summary>Maximum number of frames retained.</summary>
-    public int Capacity => _frames.Length;
+    public int Capacity => _capacity;
 
     /// <summary>Last assigned sequence number (0 when empty).</summary>
     public long Seq
@@ -110,10 +111,13 @@ public sealed class TopicRingBuffer
             byte[] bytes = serializer.SerializeSseFrame(envelope);
             var frame = new SerializedStreamFrame(envelope, bytes);
 
+            // Lazily allocate the ring array on first publish so empty/probe topics do not consume 8 KB+ upfront.
+            SerializedStreamFrame?[] frames = _frames ??= new SerializedStreamFrame?[_capacity];
+
             // Commit only after serialization succeeded so a serializer failure never burns a sequence number.
             _seq = seq;
-            _frames[(int)((seq - 1) % _frames.Length)] = frame;
-            long oldest = seq - _frames.Length + 1;
+            frames[(int)((seq - 1) % frames.Length)] = frame;
+            long oldest = seq - frames.Length + 1;
             _oldestSeq = oldest > 1 ? oldest : 1;
             return frame;
         }
@@ -143,7 +147,7 @@ public sealed class TopicRingBuffer
                 return new ReplayResult(ReplayStatus.RequireResync, Array.Empty<SerializedStreamFrame>(), cursor);
             }
 
-            if (_oldestSeq <= clientSeq + 1)
+            if (_oldestSeq <= clientSeq + 1 && _frames is not null)
             {
                 int count = (int)(_seq - clientSeq);
                 var frames = new SerializedStreamFrame[count];

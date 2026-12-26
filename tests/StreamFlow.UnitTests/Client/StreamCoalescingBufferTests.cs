@@ -232,6 +232,23 @@ public sealed class StreamCoalescingBufferTests
     }
 
     [Fact]
+    public void UpsertFollowedByPatch_PreservesUpsertOpAndMergesJsonObjects()
+    {
+        using StreamCoalescingBuffer buffer = Create();
+        buffer.Enqueue(Envelopes.Create(StreamOp.Upsert, key: "k1", version: 5, payload: "{\"a\":1,\"b\":2}"));
+        buffer.Enqueue(Envelopes.Create(StreamOp.Patch, key: "k1", version: 6, payload: "{\"b\":20,\"c\":3}"));
+
+        CoalescedBatch batch = buffer.FlushNow();
+
+        Assert.Equal(1, buffer.CoalescedCount);
+        StreamEnvelope merged = Assert.Single(batch.Upserts);
+        Assert.Empty(batch.Patches);
+        Assert.Equal(StreamOp.Upsert, merged.Op);
+        Assert.Equal(6, merged.Version);
+        Assert.Equal("{\"a\":1,\"b\":20,\"c\":3}", merged.PayloadJson);
+    }
+
+    [Fact]
     public void Constructor_ValidatesOptions()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new StreamCoalescingBuffer(new StreamCoalescingOptions { FlushInterval = TimeSpan.Zero, AutoStartTimer = false }));

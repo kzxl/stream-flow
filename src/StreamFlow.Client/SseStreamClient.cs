@@ -501,7 +501,23 @@ public sealed class SseStreamClient : IDisposable
                 int read;
                 try
                 {
-                    read = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false);
+                    Task<int> readTask = stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken);
+                    if (!readTask.IsCompleted)
+                    {
+                        Task completed = await Task.WhenAny(readTask, state.KilledTask).ConfigureAwait(false);
+                        if (completed == state.KilledTask)
+                        {
+                            if (state.TimedOut)
+                            {
+                                throw new TimeoutException("No data received within the watchdog timeout; the connection was closed.");
+                            }
+
+                            cancellationToken.ThrowIfCancellationRequested();
+                            return total;
+                        }
+                    }
+
+                    read = await readTask.ConfigureAwait(false);
                 }
                 catch (Exception ex) when (state.TimedOut)
                 {
@@ -1029,6 +1045,7 @@ public sealed class SseStreamClient : IDisposable
     {
         private readonly Stream _stream;
         private readonly IDisposable _resource;
+        private readonly TaskCompletionSource<bool> _killedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private long _lastActivity;
         private int _killed;
         private int _timedOut;
@@ -1039,6 +1056,8 @@ public sealed class SseStreamClient : IDisposable
             _resource = resource;
             _lastActivity = Stopwatch.GetTimestamp();
         }
+
+        public Task KilledTask => _killedTcs.Task;
 
         public bool TimedOut
         {
@@ -1062,7 +1081,7 @@ public sealed class SseStreamClient : IDisposable
 
         public void Touch() => Interlocked.Exchange(ref _lastActivity, Stopwatch.GetTimestamp());
 
-        /// <summary>Disposes the response and the stream exactly once; safe from any thread.</summary>
+        /// <summary>Signals termination immediately and disposes response/stream off-thread so a draining socket cannot stall the watchdog.</summary>
         public void Kill()
         {
             if (Interlocked.Exchange(ref _killed, 1) != 0)
@@ -1070,23 +1089,28 @@ public sealed class SseStreamClient : IDisposable
                 return;
             }
 
-            try
-            {
-                _resource.Dispose();
-            }
-            catch (Exception)
-            {
-                // Best-effort teardown.
-            }
+            _killedTcs.TrySetResult(true);
 
-            try
+            _ = Task.Run(() =>
             {
-                _stream.Dispose();
-            }
-            catch (Exception)
-            {
-                // Best-effort teardown.
-            }
+                try
+                {
+                    _resource.Dispose();
+                }
+                catch (Exception)
+                {
+                    // Best-effort teardown.
+                }
+
+                try
+                {
+                    _stream.Dispose();
+                }
+                catch (Exception)
+                {
+                    // Best-effort teardown.
+                }
+            });
         }
     }
 }

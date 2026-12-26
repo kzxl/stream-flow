@@ -85,7 +85,7 @@ using StreamFlow.Backplane.SqlServer;
 // Also calls AddStreamFlow() (idempotent) and registers a hosted poller.
 builder.Services.AddStreamFlowSqlServerBackplane(options =>
 {
-    options.ConnectionString = builder.Configuration.GetConnectionString("Erp")!;
+    options.ConnectionString = builder.Configuration.GetConnectionString("StreamFlow")!;
     options.Schema = "dbo";
     options.TableName = "StreamFlowEvents";
     options.AutoCreateSchema = true;
@@ -119,7 +119,7 @@ using StreamFlow.Client;
 
 var client = new SseStreamClient(new StreamClientOptions
 {
-    BaseUri = new Uri("https://erp.example.com/"),
+    BaseUri = new Uri("https://stream.example.com/"),
     AccessTokenProvider = ct => tokenCache.GetAccessTokenAsync(ct), // Func<CancellationToken, Task<string?>>
 });
 
@@ -185,7 +185,7 @@ const coalescer = new StreamCoalescer({
 });
 
 const client = new StreamFlowClient({
-  baseUrl: "https://erp.example.com",
+  baseUrl: "https://stream.example.com",
   topics: ["orders"],
   headers: async () => ({ authorization: `Bearer ${await getAccessToken()}` }),
   // transport: "eventsource", ticket: true,  // browser EventSource with a single-use ticket
@@ -269,8 +269,28 @@ It measures:
 2. UI redraw reduction of `StreamCoalescingBuffer` (10,000 updates across 50 keys).
 3. `TopicRingBuffer` replay throughput (1024-slot ring, 10,000 lookups).
 
-> Published numbers are pending. Results will be added here, with hardware and runtime details, once they have been
-> collected on reference hardware. Run the harness locally to obtain figures for your environment.
+Measured on `.NET 9.0.23 (X64)`, Windows 10 (`10.0.19045`), 12 logical CPUs (`Server GC: False`):
+
+| Scenario | Subs | Events | Frames | Elapsed ms | Events/s | Frames/s | Alloc MB | Alloc B/frame | Gen0 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `StreamBroker` shared-byte | 100 | 2,000 | 200,000 | 29.26 | 68,353 | 6,835,270 | 1.25 | 6.6 | 0 |
+| Naive per-subscriber JSON | 100 | 2,000 | 200,000 | 412.98 | 4,843 | 484,279 | 207.82 | 1,089.6 | 34 |
+| `StreamBroker` shared-byte | 500 | 2,000 | 1,000,000 | 164.95 | 12,125 | 6,062,410 | 2.08 | 2.2 | 0 |
+| Naive per-subscriber JSON | 500 | 2,000 | 1,000,000 | 844.79 | 2,367 | 1,183,729 | 1,038.30 | 1,088.7 | 173 |
+
+- **100 subscribers:** **14.11×** faster, **165.92×** less allocation (`0` Gen0 GCs vs `34`).
+- **500 subscribers:** **5.12×** faster, **500.03×** less allocation (`2.08 MB` vs `1,038.30 MB`, `0` Gen0 GCs vs `173`).
+
+| UI Coalescing (10,000 updates, 50 keys) | Batches | Rows applied | Compacted | Stale drops | Echo drops | Redraw reduction | Row reduction | Updates/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Every 100 updates | 100 | 5,000 | 4,857 | 103 | 40 | 99.00% | 50.00% | 1,606,039 |
+| Single burst | 1 | 50 | 9,807 | 103 | 40 | 99.99% | 99.50% | 1,768,753 |
+
+| `TopicRingBuffer` replay (1,024-slot ring, 10,000 lookups) | Frames/lookup | Elapsed ms | Replays/s | Frames/s | Alloc B/replay | Gen0 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Replay 50 missed frames | 50 | 12.04 | 830,620 | 41,530,999 | 472.1 | 0 |
+| Replay 1,024 missed frames (full ring) | 1,024 | 179.37 | 55,752 | 57,089,781 | 8,264.1 | 13 |
+| Evicted gap (`RequireResync`) | 0 | 0.65 | 15,274,171 | 0 | 48.1 | 0 |
 
 ## Building
 

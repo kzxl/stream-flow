@@ -279,13 +279,163 @@ public sealed class StreamCoalescingBuffer : IDisposable
             _tombstones[key] = new Tombstone(version, now + _options.TombstoneTtl);
         }
 
-        if (_pendingByKey.ContainsKey(key))
+        if (_pendingByKey.TryGetValue(key, out StreamEnvelope? previous))
         {
             Interlocked.Increment(ref _coalescedCount);
+            if (incoming.Op == StreamOp.Patch && previous.Op != StreamOp.Delete)
+            {
+                string? mergedPayload = TryMergeJsonObjects(previous.PayloadJson, incoming.PayloadJson);
+                if (mergedPayload != null)
+                {
+                    incoming = new StreamEnvelope(
+                        incoming.Topic,
+                        incoming.Epoch,
+                        incoming.Seq,
+                        previous.Op,
+                        incoming.Key,
+                        incoming.Version,
+                        incoming.Origin,
+                        incoming.TimestampUtc,
+                        mergedPayload);
+                }
+            }
         }
 
         _pendingByKey[key] = incoming;
         return true;
+    }
+
+    private static string? TryMergeJsonObjects(string? baseJson, string? patchJson)
+    {
+        if (string.IsNullOrWhiteSpace(baseJson) || string.IsNullOrWhiteSpace(patchJson))
+        {
+            return null;
+        }
+
+        string? baseText = baseJson!.Trim();
+        string? patchText = patchJson!.Trim();
+        if (baseText.Length < 2 || patchText.Length < 2 || baseText[0] != '{' || baseText[baseText.Length - 1] != '}' || patchText[0] != '{' || patchText[patchText.Length - 1] != '}')
+        {
+            return null;
+        }
+
+        var merged = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!TryReadTopLevelObjectMembers(baseText, merged) || !TryReadTopLevelObjectMembers(patchText, merged))
+        {
+            return null;
+        }
+
+        var sb = new System.Text.StringBuilder(baseText.Length + patchText.Length);
+        sb.Append('{');
+        bool first = true;
+        foreach (KeyValuePair<string, string> pair in merged)
+        {
+            if (!first)
+            {
+                sb.Append(',');
+            }
+
+            first = false;
+            sb.Append(pair.Key).Append(':').Append(pair.Value);
+        }
+
+        sb.Append('}');
+        return sb.ToString();
+    }
+
+    private static bool TryReadTopLevelObjectMembers(string json, Dictionary<string, string> target)
+    {
+        int i = 1;
+        int end = json.Length - 1;
+        while (i < end)
+        {
+            while (i < end && char.IsWhiteSpace(json[i])) i++;
+            if (i >= end) return true;
+            if (json[i] != '"') return false;
+
+            int keyStart = i;
+            if (!SkipJsonString(json, ref i)) return false;
+            string rawKey = json.Substring(keyStart, i - keyStart);
+
+            while (i < end && char.IsWhiteSpace(json[i])) i++;
+            if (i >= end || json[i] != ':') return false;
+            i++;
+            while (i < end && char.IsWhiteSpace(json[i])) i++;
+
+            int valStart = i;
+            if (!SkipJsonValue(json, ref i, end)) return false;
+            string rawValue = json.Substring(valStart, i - valStart).Trim();
+            target[rawKey] = rawValue;
+
+            while (i < end && char.IsWhiteSpace(json[i])) i++;
+            if (i >= end) return true;
+            if (json[i] != ',') return false;
+            i++;
+        }
+
+        return true;
+    }
+
+    private static bool SkipJsonString(string json, ref int i)
+    {
+        i++; // opening quote
+        while (i < json.Length)
+        {
+            char c = json[i++];
+            if (c == '\\')
+            {
+                if (i >= json.Length) return false;
+                i++;
+            }
+            else if (c == '"')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool SkipJsonValue(string json, ref int i, int end)
+    {
+        if (i >= end) return false;
+        char c = json[i];
+        if (c == '"')
+        {
+            return SkipJsonString(json, ref i);
+        }
+
+        if (c == '{' || c == '[')
+        {
+            int depth = 0;
+            while (i < end)
+            {
+                char ch = json[i];
+                if (ch == '"')
+                {
+                    if (!SkipJsonString(json, ref i)) return false;
+                    continue;
+                }
+
+                if (ch == '{' || ch == '[') depth++;
+                else if (ch == '}' || ch == ']')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        i++;
+                        return true;
+                    }
+                }
+
+                i++;
+            }
+
+            return false;
+        }
+
+        while (i < end && json[i] != ',' && json[i] != '}') i++;
+        return i > 0;
     }
 
     private void PruneIfDue(DateTimeOffset now)

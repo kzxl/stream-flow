@@ -136,6 +136,16 @@ describe("StreamCoalescer", () => {
     assert.deepEqual(b.envelopes.map(e => e.topic), ["c"]);
   });
 
+  it("treats ver=0 as unversioned and accepts repeated updates", () => {
+    const c = new StreamCoalescer({ autoStart: false });
+    c.enqueue(env({ seq: 1, op: "upsert", key: "k", ver: 0, payload: { v: 1 } }));
+    c.enqueue(env({ seq: 2, op: "upsert", key: "k", ver: 0, payload: { v: 2 } }));
+    const b = c.flushNow()!;
+    assert.equal(c.metrics.staleDroppedCount, 0);
+    assert.equal(b.envelopes.length, 1);
+    assert.deepEqual(b.envelopes[0]!.payload, { v: 2 });
+  });
+
   it("auto-flushes on the interval and stops after dispose", async () => {
     const batches: unknown[] = [];
     const c = new StreamCoalescer({ flushIntervalMs: 5, onFlush: b => batches.push(b) });
@@ -266,7 +276,7 @@ describe("StreamFlowClient", () => {
     await waitFor(() => s.streams.length === 2);
     const u = new URL(s.streams[1]!.url);
     assert.equal(u.searchParams.get("topics"), "orders,lots");
-    assert.equal(u.searchParams.get("cursors"), "e1:7,");
+    assert.equal(u.searchParams.get("cursors"), "orders|e1|7");
     assert.ok(states.includes("reconnecting"));
     s.event("connected", hello(7));
     await waitFor(() => c.state === "open");

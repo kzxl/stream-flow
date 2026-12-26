@@ -11,16 +11,18 @@ public sealed class SqlStreamQueries
         TableName = SqlServerBackplaneOptions.EnsureValidIdentifier(tableName, nameof(tableName));
         QualifiedTable = $"[{Schema}].[{TableName}]";
 
-        // MIN_ACTIVE_ROWVERSION() gating: rows at or above it may belong to still-open transactions, so reading only
-        // below it guarantees that no lower RowVer can commit later (gap-free despite commit-order inversion).
-        ReadBatchSql = $@"SELECT TOP (@BatchSize) EventId, RowVer, Topic, Op, EntityKey, Version, Origin, PayloadJson, CreatedAtUtc
+        // Compute MIN_ACTIVE_ROWVERSION() in its own statement before the SELECT so RCSI/SNAPSHOT reads cannot
+        // observe a snapshot older than the safe rowversion watermark (gap-free despite commit-order inversion).
+        ReadBatchSql = $@"DECLARE @SafeRowVer BINARY(8) = MIN_ACTIVE_ROWVERSION();
+SELECT TOP (@BatchSize) EventId, RowVer, Topic, Op, EntityKey, Version, Origin, PayloadJson, CreatedAtUtc
 FROM {QualifiedTable}
-WHERE RowVer > @LastRowVer AND RowVer < MIN_ACTIVE_ROWVERSION()
+WHERE RowVer > @LastRowVer AND RowVer < @SafeRowVer
 ORDER BY RowVer ASC;";
 
-        GetInitialWatermarkSql = $@"SELECT ISNULL(MAX(RowVer), 0x0000000000000000)
+        GetInitialWatermarkSql = $@"DECLARE @SafeRowVer BINARY(8) = MIN_ACTIVE_ROWVERSION();
+SELECT ISNULL(MAX(RowVer), 0x0000000000000000)
 FROM {QualifiedTable}
-WHERE RowVer < MIN_ACTIVE_ROWVERSION();";
+WHERE RowVer < @SafeRowVer;";
 
         InsertEventSql = $@"INSERT INTO {QualifiedTable} (Topic, Op, EntityKey, Version, Origin, PayloadJson, CreatedAtUtc)
 VALUES (@Topic, @Op, @EntityKey, @Version, @Origin, @PayloadJson, @CreatedAtUtc);

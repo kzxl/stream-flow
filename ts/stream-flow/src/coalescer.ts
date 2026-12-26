@@ -47,12 +47,12 @@ export class StreamCoalescer {
     const id = e.topic + "\0" + (e.key ?? e.epoch + ":" + e.seq), v = e.ver;
     const tomb = this.#tombs.get(id);
     if (tomb !== undefined && tomb <= now) this.#purge(id);
-    const last = this.#vers.get(id);
-    if ((v != null && last != null && v <= last) || (v == null && op !== "delete" && tomb !== undefined && tomb > now)) {
+    const last = this.#vers.get(id), hasV = v != null && v > 0;
+    if ((hasV && last != null && v <= last) || (!hasV && op !== "delete" && tomb !== undefined && tomb > now)) {
       m.staleDroppedCount++;
       return;
     }
-    if (v != null) this.#vers.set(id, v);
+    if (hasV) this.#vers.set(id, v);
     if (op === "delete") this.#tombs.set(id, now + (this.#o.tombstoneTtlMs ?? 45000));
     const prev = this.#pending.get(id);
     let next = e;

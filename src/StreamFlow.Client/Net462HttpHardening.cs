@@ -68,7 +68,8 @@ public static class Net462HttpHardening
         lock (SecurityProtocolLock)
         {
             SecurityProtocolType current = ServicePointManager.SecurityProtocol;
-            if ((current & SecurityProtocolType.Tls12) == 0)
+            // Preserve OS-negotiated SystemDefault (0, added as an enum member in net47) so TLS 1.3 is not downgraded to TLS 1.2-only.
+            if (current != 0 && (current & SecurityProtocolType.Tls12) == 0)
             {
                 ServicePointManager.SecurityProtocol = current | SecurityProtocolType.Tls12;
                 tlsAdded = true;

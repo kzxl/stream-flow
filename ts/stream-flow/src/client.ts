@@ -123,10 +123,8 @@ export class StreamFlowClient {
     const o = this.#o, q = new URLSearchParams(), t = [...this.#topics];
     if (t.length) {
       q.set("topics", t.join(","));
-      q.set("cursors", t.map(x => {
-        const c = this.#cursors.get(x);
-        return c ? c.epoch + ":" + c.seq : "";
-      }).join(","));
+      const cs = t.flatMap(x => { const c = this.#cursors.get(x); return c ? [`${x}|${c.epoch}|${c.seq}`] : []; });
+      if (cs.length) q.set("cursors", cs.join(","));
     }
     if (o.ticket) q.set("ticket", (await this.#post("/ticket")).ticket);
     if (this.#closed) return;

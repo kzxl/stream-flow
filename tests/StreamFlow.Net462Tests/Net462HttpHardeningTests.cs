@@ -59,6 +59,73 @@ public sealed class Net462HttpHardeningTests
     }
 
     [Fact]
+    public void EnsureHostDefaults_RaisesDefaultConnectionLimit_NeverLowersIt()
+    {
+        int original = ServicePointManager.DefaultConnectionLimit;
+        try
+        {
+            ServicePointManager.DefaultConnectionLimit = 2;
+            Net462HttpHardening.EnsureHostDefaults(new Uri("http://hardening-default.invalid/"), 24);
+            Assert.True(ServicePointManager.DefaultConnectionLimit >= 24);
+
+            ServicePointManager.DefaultConnectionLimit = 100;
+            Net462HttpHardening.EnsureHostDefaults(new Uri("http://hardening-default.invalid/"), 24);
+            Assert.Equal(100, ServicePointManager.DefaultConnectionLimit);
+        }
+        finally
+        {
+            ServicePointManager.DefaultConnectionLimit = original;
+        }
+    }
+
+    [Fact]
+    public void EnsureHostDefaults_StronglyRetainsHardenedServicePoint_AcrossGc()
+    {
+        int originalDefault = ServicePointManager.DefaultConnectionLimit;
+        try
+        {
+            var uri = new Uri("http://hardening-retain.invalid:8123/some/path?x=1");
+            ServicePoint hardened = ServicePointManager.FindServicePoint(uri);
+            hardened.ConnectionLimit = 2;
+            Net462HttpHardening.EnsureHostDefaults(uri, 20);
+
+            ServicePoint? retained = Net462HttpHardening.GetRetainedServicePoint(new Uri("http://hardening-retain.invalid:8123/other"));
+            Assert.Same(hardened, retained);
+            var weak = new WeakReference(hardened);
+            hardened = null!;
+            retained = null;
+
+            // Even with a low process default, a collected ServicePoint would come back with limit 2.
+            ServicePointManager.DefaultConnectionLimit = 2;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            Assert.True(weak.IsAlive, "The hardened ServicePoint was collected.");
+            ServicePoint after = ServicePointManager.FindServicePoint(uri);
+            Assert.Same(weak.Target, after);
+            Assert.Equal(20, after.ConnectionLimit);
+        }
+        finally
+        {
+            ServicePointManager.DefaultConnectionLimit = originalDefault;
+        }
+    }
+
+    [Fact]
+    public void EnsureHostDefaults_RetentionIsBounded()
+    {
+        for (int i = 0; i < Net462HttpHardening.MaxRetainedServicePoints + 20; i++)
+        {
+            Net462HttpHardening.EnsureHostDefaults(new Uri("http://hardening-bound-" + i + ".invalid/"), 4);
+        }
+
+        Assert.True(Net462HttpHardening.RetainedServicePointCount <= Net462HttpHardening.MaxRetainedServicePoints);
+        Assert.NotNull(Net462HttpHardening.GetRetainedServicePoint(
+            new Uri("http://hardening-bound-" + (Net462HttpHardening.MaxRetainedServicePoints + 19) + ".invalid/")));
+    }
+
+    [Fact]
     public void EnsureHostDefaults_ValidatesArguments()
     {
         Assert.Throws<ArgumentNullException>(() => Net462HttpHardening.EnsureHostDefaults(null!));

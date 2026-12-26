@@ -82,6 +82,8 @@ export interface CoalescerOptions {
   tombstoneTtlMs?: number;
   echoSuppressionTtlMs?: number;
   suppressSelfEcho?: boolean;
+  /** Upper bound of `topic+key` entries kept by the version guard (LRU eviction). Default 50000. */
+  maxTrackedKeys?: number;
   now?: () => number;
   autoStart?: boolean;
   onFlush?: (batch: CoalescedBatch) => void;

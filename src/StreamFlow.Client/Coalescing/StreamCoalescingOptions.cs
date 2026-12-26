@@ -22,6 +22,13 @@ public sealed class StreamCoalescingOptions
     /// <summary>Start the periodic flush timer on construction. Default <see langword="true"/>.</summary>
     public bool AutoStartTimer { get; set; } = true;
 
+    /// <summary>
+    /// Upper bound of <c>(topic, key)</c> entries kept by the monotonic version guard. The least recently used entries
+    /// are evicted beyond this bound so long sessions over unbounded key spaces cannot grow memory without limit.
+    /// Default 50 000.
+    /// </summary>
+    public int MaxTrackedKeys { get; set; } = 50_000;
+
     /// <summary>Optional clock for deterministic TTL tests; defaults to <see cref="DateTimeOffset.UtcNow"/>.</summary>
     public Func<DateTimeOffset>? Clock { get; set; }
 }

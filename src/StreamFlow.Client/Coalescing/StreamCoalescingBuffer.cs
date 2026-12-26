@@ -24,7 +24,10 @@ public sealed class StreamCoalescingBuffer : IDisposable
 
     private readonly Dictionary<string, DateTimeOffset> _origins = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
     private readonly Dictionary<CompositeKey, Tombstone> _tombstones = new Dictionary<CompositeKey, Tombstone>();
-    private readonly Dictionary<CompositeKey, long> _knownVersions = new Dictionary<CompositeKey, long>();
+
+    // O(1) LRU version table: most recently used entries live at the tail of _versionOrder.
+    private readonly Dictionary<CompositeKey, LinkedListNode<VersionEntry>> _knownVersions = new Dictionary<CompositeKey, LinkedListNode<VersionEntry>>();
+    private readonly LinkedList<VersionEntry> _versionOrder = new LinkedList<VersionEntry>();
     private Dictionary<CompositeKey, StreamEnvelope> _pendingByKey = new Dictionary<CompositeKey, StreamEnvelope>();
     private List<StreamEnvelope> _pendingSignals = new List<StreamEnvelope>();
     private List<string> _pendingResync = new List<string>();
@@ -52,6 +55,11 @@ public sealed class StreamCoalescingBuffer : IDisposable
         if (_options.TombstoneTtl < TimeSpan.Zero || _options.EchoSuppressionTtl < TimeSpan.Zero)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "TTL values must not be negative.");
+        }
+
+        if (_options.MaxTrackedKeys <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxTrackedKeys must be positive.");
         }
 
         _clock = _options.Clock ?? (() => DateTimeOffset.UtcNow);
@@ -88,6 +96,18 @@ public sealed class StreamCoalescingBuffer : IDisposable
             lock (_sync)
             {
                 return _pendingByKey.Count;
+            }
+        }
+    }
+
+    /// <summary>Number of <c>(topic, key)</c> entries currently tracked by the version guard (bounded by <see cref="StreamCoalescingOptions.MaxTrackedKeys"/>).</summary>
+    public int TrackedKeyCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _knownVersions.Count;
             }
         }
     }
@@ -250,16 +270,23 @@ public sealed class StreamCoalescingBuffer : IDisposable
         var key = new CompositeKey(incoming.Topic, incoming.Key ?? string.Empty);
         long version = incoming.Version;
 
+        bool hasTombstone = _tombstones.TryGetValue(key, out Tombstone tombstone);
+        if (hasTombstone && tombstone.ExpiresAt <= now)
+        {
+            // Unified expiry (parity with the TS coalescer): the key may be cleanly re-created after the TTL.
+            ExpireTombstone(key);
+            hasTombstone = false;
+        }
+
         if (incoming.Op != StreamOp.Delete
-            && _tombstones.TryGetValue(key, out Tombstone tombstone)
-            && tombstone.ExpiresAt > now
+            && hasTombstone
             && (version <= tombstone.Version || version == 0))
         {
             Interlocked.Increment(ref _staleDroppedCount);
             return false;
         }
 
-        if (version > 0 && _knownVersions.TryGetValue(key, out long known) && known > 0)
+        if (version > 0 && TryGetKnownVersion(key, out long known) && known > 0)
         {
             bool stale = incoming.Op == StreamOp.Delete ? version < known : version <= known;
             if (stale)
@@ -271,12 +298,18 @@ public sealed class StreamCoalescingBuffer : IDisposable
 
         if (version > 0)
         {
-            _knownVersions[key] = version;
+            SetKnownVersion(key, version);
         }
 
         if (incoming.Op == StreamOp.Delete)
         {
             _tombstones[key] = new Tombstone(version, now + _options.TombstoneTtl);
+        }
+        else if (hasTombstone)
+        {
+            // Re-created by a strictly higher version: the version guard now protects the key, so the tombstone
+            // must not purge that newer version when it expires.
+            _tombstones.Remove(key);
         }
 
         if (_pendingByKey.TryGetValue(key, out StreamEnvelope? previous))
@@ -462,7 +495,7 @@ public sealed class StreamCoalescingBuffer : IDisposable
             {
                 foreach (CompositeKey key in expired)
                 {
-                    _tombstones.Remove(key);
+                    ExpireTombstone(key);
                 }
             }
         }
@@ -485,6 +518,61 @@ public sealed class StreamCoalescingBuffer : IDisposable
                     _origins.Remove(origin);
                 }
             }
+        }
+    }
+
+    /// <summary>Removes an expired tombstone together with its version entry.</summary>
+    private void ExpireTombstone(CompositeKey key)
+    {
+        _tombstones.Remove(key);
+        if (_knownVersions.TryGetValue(key, out LinkedListNode<VersionEntry>? node))
+        {
+            _knownVersions.Remove(key);
+            _versionOrder.Remove(node);
+        }
+    }
+
+    /// <summary>Reads a tracked version and marks the key as most recently used.</summary>
+    private bool TryGetKnownVersion(CompositeKey key, out long version)
+    {
+        if (_knownVersions.TryGetValue(key, out LinkedListNode<VersionEntry>? node))
+        {
+            if (!ReferenceEquals(node, _versionOrder.Last))
+            {
+                _versionOrder.Remove(node);
+                _versionOrder.AddLast(node);
+            }
+
+            version = node.Value.Version;
+            return true;
+        }
+
+        version = 0;
+        return false;
+    }
+
+    /// <summary>Stores a version as most recently used, evicting least recently used keys beyond the bound.</summary>
+    private void SetKnownVersion(CompositeKey key, long version)
+    {
+        if (_knownVersions.TryGetValue(key, out LinkedListNode<VersionEntry>? node))
+        {
+            node.Value = new VersionEntry(key, version);
+            if (!ReferenceEquals(node, _versionOrder.Last))
+            {
+                _versionOrder.Remove(node);
+                _versionOrder.AddLast(node);
+            }
+
+            return;
+        }
+
+        _knownVersions[key] = _versionOrder.AddLast(new VersionEntry(key, version));
+        int max = _options.MaxTrackedKeys;
+        while (_knownVersions.Count > max)
+        {
+            LinkedListNode<VersionEntry> oldest = _versionOrder.First!;
+            _versionOrder.RemoveFirst();
+            _knownVersions.Remove(oldest.Value.Key);
         }
     }
 
@@ -539,6 +627,19 @@ public sealed class StreamCoalescingBuffer : IDisposable
         public long Version { get; }
 
         public DateTimeOffset ExpiresAt { get; }
+    }
+
+    private readonly struct VersionEntry
+    {
+        public VersionEntry(CompositeKey key, long version)
+        {
+            Key = key;
+            Version = version;
+        }
+
+        public CompositeKey Key { get; }
+
+        public long Version { get; }
     }
 
     private readonly struct CompositeKey : IEquatable<CompositeKey>

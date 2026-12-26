@@ -47,13 +47,16 @@ export class StreamCoalescer {
     const id = e.topic + "\0" + (e.key ?? e.epoch + ":" + e.seq), v = e.ver;
     const tomb = this.#tombs.get(id);
     if (tomb !== undefined && tomb <= now) this.#purge(id);
-    const last = this.#vers.get(id), hasV = v != null && v > 0;
+    const vs = this.#vers, last = vs.get(id), hasV = v != null && v > 0;
     if ((hasV && last != null && v <= last) || (!hasV && op !== "delete" && tomb !== undefined && tomb > now)) {
       m.staleDroppedCount++;
       return;
     }
-    if (hasV) this.#vers.set(id, v);
+    // O(1) LRU via Map insertion order: re-insert as newest, evict the oldest beyond maxTrackedKeys.
+    if (hasV && (vs.delete(id), vs.set(id, v).size > (this.#o.maxTrackedKeys ?? 5e4))) vs.delete(vs.keys().next().value!);
+    // A re-create past a live tombstone drops it so its expiry cannot purge the newer version.
     if (op === "delete") this.#tombs.set(id, now + (this.#o.tombstoneTtlMs ?? 45000));
+    else this.#tombs.delete(id);
     const prev = this.#pending.get(id);
     let next = e;
     if (prev) {

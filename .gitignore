@@ -1,0 +1,22 @@
+# Build artifacts
+bin/
+obj/
+artifacts/
+TestResults/
+*.nupkg
+*.snupkg
+
+# Node / TypeScript
+node_modules/
+ts/stream-flow/dist/
+*.log
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+.DS_Store
+Thumbs.db

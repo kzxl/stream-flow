@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net462;net8.0-windows</TargetFrameworks>
+    <UseWPF>true</UseWPF>
+    <PackageId>StreamFlow.Client.Wpf</PackageId>
+    <Description>WPF Dispatcher adapter for StreamFlow coalesced delta streams.</Description>
+    <PackageTags>realtime;wpf;dispatcher;net462;streamflow</PackageTags>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net462'">
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\StreamFlow.Abstractions\StreamFlow.Abstractions.csproj" />
+    <ProjectReference Include="..\StreamFlow.Client\StreamFlow.Client.csproj" />
+  </ItemGroup>
+</Project>

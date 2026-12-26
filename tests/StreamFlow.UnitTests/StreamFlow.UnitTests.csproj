@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\StreamFlow.Abstractions\StreamFlow.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\StreamFlow.Server\StreamFlow.Server.csproj" />
+    <ProjectReference Include="..\..\src\StreamFlow.Backplane.SqlServer\StreamFlow.Backplane.SqlServer.csproj" />
+    <ProjectReference Include="..\..\src\StreamFlow.Client\StreamFlow.Client.csproj" />
+    <ProjectReference Include="..\..\src\StreamFlow.Client.WinForms\StreamFlow.Client.WinForms.csproj" />
+    <ProjectReference Include="..\..\src\StreamFlow.Client.Wpf\StreamFlow.Client.Wpf.csproj" />
+  </ItemGroup>
+</Project>

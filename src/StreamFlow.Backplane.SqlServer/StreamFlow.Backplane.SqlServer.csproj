@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net9.0</TargetFrameworks>
+    <PackageId>StreamFlow.Backplane.SqlServer</PackageId>
+    <Description>SQL Server 2012+ gap-free backplane for StreamFlow using MIN_ACTIVE_ROWVERSION().</Description>
+    <PackageTags>realtime;sqlserver;rowversion;backplane;outbox;streamflow</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\StreamFlow.Abstractions\StreamFlow.Abstractions.csproj" />
+    <ProjectReference Include="..\StreamFlow.Server\StreamFlow.Server.csproj" />
+  </ItemGroup>
+</Project>

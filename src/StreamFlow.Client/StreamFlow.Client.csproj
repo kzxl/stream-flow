@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net462;netstandard2.0;net8.0</TargetFrameworks>
+    <PackageId>StreamFlow.Client</PackageId>
+    <Description>Zero-dependency SSE client with net462 network hardening, epoch:seq resume, watchdog, and keyed UI coalescing buffer.</Description>
+    <PackageTags>realtime;sse;client;net462;coalescing;streamflow</PackageTags>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net462'">
+    <Reference Include="System.Net.Http" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\StreamFlow.Abstractions\StreamFlow.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net9.0</TargetFrameworks>
+    <PackageId>StreamFlow.Server</PackageId>
+    <Description>In-process ASP.NET Core SSE broker with shared-byte fanout, epoch:seq replay, ticket auth, and dynamic subscriptions.</Description>
+    <PackageTags>realtime;sse;aspnetcore;delta-sync;streamflow</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\StreamFlow.Abstractions\StreamFlow.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

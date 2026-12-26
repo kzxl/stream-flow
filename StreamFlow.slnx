@@ -1,0 +1,17 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/StreamFlow.Abstractions/StreamFlow.Abstractions.csproj" />
+    <Project Path="src/StreamFlow.Server/StreamFlow.Server.csproj" />
+    <Project Path="src/StreamFlow.Backplane.SqlServer/StreamFlow.Backplane.SqlServer.csproj" />
+    <Project Path="src/StreamFlow.Client/StreamFlow.Client.csproj" />
+    <Project Path="src/StreamFlow.Client.WinForms/StreamFlow.Client.WinForms.csproj" />
+    <Project Path="src/StreamFlow.Client.Wpf/StreamFlow.Client.Wpf.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/StreamFlow.UnitTests/StreamFlow.UnitTests.csproj" />
+    <Project Path="tests/StreamFlow.Net462Tests/StreamFlow.Net462Tests.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/StreamFlow.Benchmarks/StreamFlow.Benchmarks.csproj" />
+  </Folder>
+</Solution>

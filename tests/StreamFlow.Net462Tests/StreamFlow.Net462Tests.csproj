@@ -11,6 +11,9 @@
     <PackageReference Include="xunit.runner.visualstudio" />
   </ItemGroup>
   <ItemGroup>
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\StreamFlow.Abstractions\StreamFlow.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\StreamFlow.Client\StreamFlow.Client.csproj" />
   </ItemGroup>

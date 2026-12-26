@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StreamFlow Live Orders</title>
+  <meta name="description" content="StreamFlow demo: ASP.NET Core 9.0 SSE broker with coalesced client-side delta-sync.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body data-conn="connecting">
+  <header class="topbar">
+    <div class="brand">
+      <h1 class="brand-title">StreamFlow Live Orders</h1>
+      <span class="badge-platform">ASP.NET Core 9.0 · SSE + Coalesced Delta-Sync</span>
+    </div>
+
+    <div class="session" aria-live="polite">
+      <span class="conn-pill" id="conn-pill" data-state="connecting">
+        <span class="conn-dot" aria-hidden="true"></span>
+        <span id="conn-text">Connecting</span>
+      </span>
+      <span class="cursor" title="Topic cursor (epoch:seq)">
+        <span class="cursor-label">orders</span>
+        <code id="cursor-value">—:—</code>
+      </span>
+    </div>
+
+    <div class="actions">
+      <button type="button" class="btn btn-secondary" id="btn-gap" disabled>Publish 50 Gap</button>
+      <button type="button" class="btn btn-secondary" id="btn-reset" disabled>Reset Epoch</button>
+      <button type="button" class="btn btn-primary" id="btn-burst" disabled>Run 2,000 Burst</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="telemetry" aria-label="Live telemetry">
+      <div class="metric">
+        <span class="metric-label">Raw Events</span>
+        <span class="metric-value" id="m-raw">0</span>
+        <span class="metric-sub">SSE frames received</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">UI Batches</span>
+        <span class="metric-value" id="m-batches">0</span>
+        <span class="metric-sub">100 ms coalesced flushes</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Redraw Saved</span>
+        <span class="metric-value metric-ok" id="m-saved">—</span>
+        <span class="metric-sub">1 − batches / events</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Stale Dropped</span>
+        <span class="metric-value" id="m-stale">0</span>
+        <span class="metric-sub">ver guard rejections</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Server Serialized</span>
+        <span class="metric-value" id="m-serialized">—</span>
+        <span class="metric-sub" id="m-serialized-sub">published events</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Server Fanout Written</span>
+        <span class="metric-value" id="m-written">—</span>
+        <span class="metric-sub" id="m-written-sub">fanout frames</span>
+      </div>
+    </section>
+
+    <div class="banner" id="error-banner" role="alert" hidden>
+      <svg class="banner-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" stroke-width="1.5"/>
+        <path d="M8 4.5v4.25M8 11.2v.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+      <span class="banner-text" id="error-text">Something went wrong.</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-retry">Retry</button>
+    </div>
+
+    <section class="panel" id="panel" data-state="loading" aria-label="Orders">
+      <div class="table-scroll" id="table-scroll">
+        <table class="grid">
+          <colgroup>
+            <col class="c-code"><col class="c-customer"><col class="c-wh"><col class="c-status">
+            <col class="c-qty"><col class="c-amount"><col class="c-ver"><col class="c-updated">
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">Code</th>
+              <th scope="col">Customer</th>
+              <th scope="col">Warehouse</th>
+              <th scope="col">Status</th>
+              <th scope="col" class="num">Qty</th>
+              <th scope="col" class="num">Amount</th>
+              <th scope="col" class="num">Ver</th>
+              <th scope="col" class="num">Updated</th>
+            </tr>
+          </thead>
+          <tbody id="rows-skeleton" class="skeleton" aria-hidden="true"></tbody>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+
+      <div class="panel-message" id="empty-state">
+        <p class="panel-message-title">No orders in the snapshot</p>
+        <p class="panel-message-body">The server returned zero rows for topic <code>orders</code>.</p>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-reload">Reload Snapshot</button>
+      </div>
+
+      <div class="panel-message" id="error-state">
+        <p class="panel-message-title">Snapshot unavailable</p>
+        <p class="panel-message-body">The order table will load once the server responds.</p>
+      </div>
+
+      <footer class="panel-foot">
+        <span id="row-count">0 orders</span>
+        <span id="last-flush">No flush yet</span>
+      </footer>
+    </section>
+
+    <section class="eventlog" aria-label="Event log">
+      <ol class="eventlog-lines" id="event-log" role="log" aria-live="polite"></ol>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

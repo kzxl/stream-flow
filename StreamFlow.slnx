@@ -14,4 +14,8 @@
   <Folder Name="/benchmarks/">
     <Project Path="benchmarks/StreamFlow.Benchmarks/StreamFlow.Benchmarks.csproj" />
   </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/StreamFlow.Demo.Server/StreamFlow.Demo.Server.csproj" />
+    <Project Path="samples/StreamFlow.Demo.WinForms/StreamFlow.Demo.WinForms.csproj" />
+  </Folder>
 </Solution>

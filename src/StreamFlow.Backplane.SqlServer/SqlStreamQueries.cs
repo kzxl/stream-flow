@@ -25,7 +25,7 @@ FROM {QualifiedTable}
 WHERE RowVer < @SafeRowVer;";
 
         InsertEventSql = $@"INSERT INTO {QualifiedTable} (Topic, Op, EntityKey, Version, Origin, PayloadJson, CreatedAtUtc)
-VALUES (@Topic, @Op, @EntityKey, @Version, @Origin, @PayloadJson, @CreatedAtUtc);
+VALUES (@Topic, @Op, @EntityKey, @Version, @Origin, @PayloadJson, SYSUTCDATETIME());
 SELECT CAST(SCOPE_IDENTITY() AS BIGINT);";
 
         PruneOldEventsSql = $@"DELETE TOP (@BatchSize) FROM {QualifiedTable}
@@ -47,7 +47,10 @@ WHERE CreatedAtUtc < @CutoffUtc;";
     /// <summary>Returns the highest committed-safe <c>RowVer</c> (or zero) to start tailing from.</summary>
     public string GetInitialWatermarkSql { get; }
 
-    /// <summary>Parameters: <c>@Topic, @Op, @EntityKey, @Version, @Origin, @PayloadJson, @CreatedAtUtc</c>. Returns the new <c>EventId</c>.</summary>
+    /// <summary>
+    /// Parameters: <c>@Topic, @Op, @EntityKey, @Version, @Origin, @PayloadJson</c>. <c>CreatedAtUtc</c> is stamped by the
+    /// server (<c>SYSUTCDATETIME()</c>) so publisher clock skew cannot trigger premature retention pruning. Returns the new <c>EventId</c>.
+    /// </summary>
     public string InsertEventSql { get; }
 
     /// <summary>Parameters: <c>@BatchSize</c> (int), <c>@CutoffUtc</c> (datetime2).</summary>

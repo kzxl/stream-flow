@@ -104,7 +104,6 @@ public sealed class SqlServerStreamEventStore : ISqlStreamEventStore
             AddParameter(command, "@Version", DbType.Int64, request.Version);
             AddParameter(command, "@Origin", DbType.String, request.Origin, MaxOriginLength);
             AddParameter(command, "@PayloadJson", DbType.String, string.IsNullOrWhiteSpace(request.PayloadJson) ? null : request.PayloadJson, -1);
-            AddParameter(command, "@CreatedAtUtc", DbType.DateTime2, (request.TimestampUtc ?? DateTimeOffset.UtcNow).UtcDateTime);
 
             object? scalar = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
             long eventId = scalar is null or DBNull ? 0 : Convert.ToInt64(scalar, System.Globalization.CultureInfo.InvariantCulture);

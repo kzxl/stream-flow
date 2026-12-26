@@ -93,6 +93,8 @@ public sealed class SqlIdentifierAndQueryTests
         Assert.Contains("MIN_ACTIVE_ROWVERSION()", queries.GetInitialWatermarkSql, StringComparison.Ordinal);
         Assert.Contains("@Topic", queries.InsertEventSql, StringComparison.Ordinal);
         Assert.Contains("@PayloadJson", queries.InsertEventSql, StringComparison.Ordinal);
+        Assert.Contains("SYSUTCDATETIME()", queries.InsertEventSql, StringComparison.Ordinal);
+        Assert.DoesNotContain("@CreatedAtUtc", queries.InsertEventSql, StringComparison.Ordinal);
         Assert.Contains("@CutoffUtc", queries.PruneOldEventsSql, StringComparison.Ordinal);
         Assert.Contains("TOP (@BatchSize)", queries.PruneOldEventsSql, StringComparison.Ordinal);
     }

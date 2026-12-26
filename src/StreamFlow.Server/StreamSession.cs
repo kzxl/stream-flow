@@ -20,6 +20,7 @@ public sealed class StreamSession : IStreamTransport, IDisposable
 {
     private readonly Channel<SerializedStreamFrame> _channel;
     private readonly ConcurrentDictionary<string, byte> _topics = new(StringComparer.Ordinal);
+    private readonly object _topicsGate = new();
     private PipeWriter? _output;
     private int _overflowed;
     private int _closed;
@@ -116,6 +117,31 @@ public sealed class StreamSession : IStreamTransport, IDisposable
     }
 
     public bool TryAddTopic(string topic) => _topics.TryAdd(topic, 0);
+
+    /// <summary>Number of topics this session is subscribed to.</summary>
+    public int TopicCount => _topics.Count;
+
+    /// <summary>
+    /// Adds <paramref name="topic"/> unless the session already holds <paramref name="maxTopics"/> other topics.
+    /// Returns <see langword="true"/> when the topic is (or already was) subscribed.
+    /// </summary>
+    public bool TryAddTopic(string topic, int maxTopics)
+    {
+        lock (_topicsGate)
+        {
+            if (_topics.ContainsKey(topic))
+            {
+                return true;
+            }
+
+            if (_topics.Count >= maxTopics)
+            {
+                return false;
+            }
+
+            return _topics.TryAdd(topic, 0);
+        }
+    }
 
     public bool TryRemoveTopic(string topic) => _topics.TryRemove(topic, out _);
 

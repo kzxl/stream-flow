@@ -861,7 +861,9 @@ public sealed class SseStreamClient : IDisposable
         HttpResponseMessage response;
         using (var headersCts = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
-            headersCts.CancelAfter(CurrentWatchdogTimeout);
+            // Keep a practical floor for initial TCP/TLS/header latency even when a short heartbeat watchdog is configured.
+            long minHeaderTicks = TimeSpan.FromSeconds(5).Ticks;
+            headersCts.CancelAfter(TimeSpan.FromTicks(Math.Max(CurrentWatchdogTimeout.Ticks, minHeaderTicks)));
             try
             {
                 response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headersCts.Token).ConfigureAwait(false);

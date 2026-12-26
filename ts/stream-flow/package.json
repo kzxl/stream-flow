@@ -1,6 +1,6 @@
 {
   "name": "@kzxl/stream-flow",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency TypeScript client for StreamFlow SSE change feeds with cursor resume and UI delta coalescing.",
   "type": "module",
   "license": "MIT",
